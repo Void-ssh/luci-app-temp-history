@@ -1,6 +1,6 @@
 {
 	"luci-app-temp-history": {
-		"description": "Read temperature history, device information and logged thermal events; flush the buffer, reset min/max records, control the fan and its thermal setpoints",
+		"description": "Read temperature history, device information and logged thermal events, and download a backup of them; flush the buffer, reset records, restore a backup, control the fan and its thermal setpoints",
 		"read": {
 			"ubus": {
 				"luci.temp-status": [
@@ -17,6 +17,10 @@
 					"getEvents"
 				]
 			},
+			"cgi-io": [ "exec" ],
+			"file": {
+				"/usr/libexec/temp-history/backup.sh create": [ "exec" ]
+			},
 			"uci": [
 				"temp_history"
 			]
@@ -31,7 +35,8 @@
 					"setSetpoints",
 					"resetSetpoints",
 					"resetSys",
-					"resetHistory"
+					"resetHistory",
+					"restoreBackup"
 				],
 				"luci.temp-history": [
 					"flush",
@@ -41,8 +46,13 @@
 					"setSetpoints",
 					"resetSetpoints",
 					"resetSys",
-					"resetHistory"
+					"resetHistory",
+					"restoreBackup"
 				]
+			},
+			"cgi-io": [ "upload" ],
+			"file": {
+				"/tmp/temp-history-restore.tar.gz": [ "write" ]
 			},
 			"uci": [
 				"temp_history"

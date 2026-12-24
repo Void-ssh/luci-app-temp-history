@@ -45,10 +45,14 @@ for f in "$WORK/data/www/cgi-bin/get-temp-history.cgi" \
 done
 [ "$STAMPED" = "2" ] || { echo "expected to stamp 2 files, stamped $STAMPED" >&2; exit 1; }
 
-# rpcd ignores a plugin without the user-execute bit, and a copy out of a
-# checkout is not a mode guarantee. Set them explicitly.
+# rpcd ignores a plugin without the user-execute bit, procd cannot run an init
+# script without one, and a copy out of a checkout is not a mode guarantee.
+# Set every mode explicitly, so the package is the same wherever it is built.
+find "$WORK/data" -type d -exec chmod 0755 {} \;
+find "$WORK/data" -type f -exec chmod 0644 {} \;
 chmod 0755 "$WORK/data/usr/libexec/temp-history/"*.sh \
            "$WORK/data/usr/libexec/rpcd/"* \
+           "$WORK/data/etc/init.d/"* \
            "$WORK/data/www/cgi-bin/"*
 
 # ── Control ────────────────────────────────────────────────────────────────
@@ -61,10 +65,10 @@ Section: luci
 Maintainer: Void
 License: GPL-3.0-or-later
 Description: Temperature and fan history for LuCI.
- Long-term temperature and fan monitoring with a 30-day chart, configurable
- thresholds, manual fan control, and watchdogs that report a stalled fan, a
- stopped collector or a threshold crossing rather than leaving them silent.
- Readings are buffered in RAM and committed to flash once a day.
+ Long-term temperature and fan monitoring with 30-day and long-term charts,
+ configurable thresholds, manual fan control, and watchdogs that report a
+ stalled fan, a stopped collector or a threshold crossing rather than leaving
+ them silent. Readings are buffered in RAM and committed to flash once a day.
 EOF
 
 printf '/etc/config/temp_history\n' > "$WORK/ctl/conffiles"
@@ -101,6 +105,10 @@ echo "built $OUT/${NAME}_${IPKVER}_all.ipk"
 # ── .apk, for OpenWrt 25.12+ ───────────────────────────────────────────────
 # apk-tools 3 special-cases arch "noarch" as universally compatible, and /etc
 # is a BUILT-IN protected path, so the conffile behaviour comes for free.
+#
+# post-upgrade is NOT optional. apk runs post-install on a first install only;
+# going from one version to the next it runs post-upgrade and nothing else, so
+# without that line an upgrade replaces the files and never tells cron or rpcd.
 # `apk mkpkg --help` exits 1 in apk-tools 3.0.7 (it complains about the
 # missing info fields instead of printing help), so test for the subcommand by
 # what it says, not by its exit status.
@@ -114,6 +122,7 @@ if command -v apk >/dev/null 2>&1 && \
     --info "license:GPL-3.0-or-later" \
     --info "origin:$NAME" \
     --script "post-install:$WORK/ctl/postinst" \
+    --script "post-upgrade:$WORK/ctl/postinst" \
     --script "pre-deinstall:$WORK/ctl/prerm" \
     --files "$WORK/data" \
     --output "$OUT/${NAME}_${APKVER}_noarch.apk"

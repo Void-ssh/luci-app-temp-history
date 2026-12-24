@@ -93,7 +93,18 @@ FALLBACK_MAX=90
 FALLBACK_CUR=75
 FALLBACK_WRN=75
 
-log() { logger -t temp-history -p daemon.notice "setpoints: $*" 2>/dev/null; }
+LOG_EVENT="/usr/libexec/temp-history/log-event.sh"
+
+# In the package's event log as well, where it is installed. This file is also
+# meant to work copied on its own to another GL.iNet router, and then only the
+# system log is left.
+log() {
+  if [ -f "$LOG_EVENT" ]; then
+    sh "$LOG_EVENT" notice "setpoints: $*" 2>/dev/null
+  else
+    logger -t temp-history -p daemon.notice "setpoints: $*" 2>/dev/null
+  fi
+}
 
 err_json() { printf '{"status":"error","error":"%s"}\n' "$1"; }
 

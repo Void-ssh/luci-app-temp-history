@@ -1,20 +1,23 @@
 
 config temp-history 'main'
-	# Card/chart colouring and the dashed threshold lines on the chart.
+	# Card/chart colouring, the dashed threshold lines on the chart, and the
+	# events recorded when a sensor crosses one. After a crossing a sensor
+	# counts as back below once it is 2 degrees under the threshold.
 	option warn_temp '65'
 	option crit_temp '80'
 
-	# Rows kept in temp-history.tsv and in the RAM buffer.
-	# 2880 = 30 days at 15-minute intervals.
+	# How much 15-minute history the page shows, in rows: 96 a day, so 2880 is
+	# 30 days. The files on flash may hold up to a quarter more, because they
+	# are only cut back now and then to spare the flash. One summary a day is
+	# kept for good either way.
 	option max_rows '2880'
 
-	# Who may run flush / reset over the unauthenticated CGI.
-	#   auto - refuse when the authenticated ubus method is reachable
-	#          (OpenWrt 22.03+), allow otherwise. This is the default and
-	#          the right answer for almost everyone: it closes the CGI on
-	#          routers that don't need it and leaves it open on 21.02,
-	#          which has no ucode and therefore no ubus backend.
-	#   0    - never. The buttons stop working on routers without ubus.
+	# Who may run flush / reset over the unauthenticated CGI. The page never
+	# needs it: it goes through ubus, on 21.02 as well as on newer releases.
+	#   auto - refuse while either of the package's ubus objects answers,
+	#          which is whenever rpcd is running. The default, and the right
+	#          answer for almost everyone.
+	#   0    - never.
 	#   1    - always. POST and a matching Origin are still required, but
 	#          nothing authenticates the caller. Only set this if you know why.
 	option cgi_write 'auto'

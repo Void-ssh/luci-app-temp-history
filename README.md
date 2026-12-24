@@ -18,20 +18,29 @@ Works on **OpenWrt 21.02 and newer**, including builds with no `ucode`.
 
 ## What you get
 
-**A history page** under *Status → Temperature*: a live card per sensor with
-today's min, max and average; a 30-day chart you can drag to zoom; per-sensor
-legend toggles; an uptime strip that marks reboots.
+**A history page** under *Status → Realtime Graphs → Temperature*. A card per
+sensor with its reading, the last 24 hours as a small line, the highest and
+lowest of the past 30 days and today's average. Below them, the temperatures
+over 24 hours, 7 days or 30 days, then CPU and memory, then uptime with a mark
+at every restart. All the charts show the same stretch of time: drag across
+one to zoom in, and the others follow, so what else was going on at that moment
+is directly below.
 
-**Fan monitoring**, where the hardware has a tachometer — RPM collected in the
-same pass as the temperatures, on the same chart axis. A fan reporting **0 rpm
-reads as `0 rpm`, never as "no data"**: unlike a temperature, zero is a real
-and important measurement.
+**A long-term view**, the *1y* button: one average per day with the range from
+lowest to highest shaded around it, going back to the day the package was
+installed. See [Long-term view](#long-term-view).
+
+**Fan monitoring**, where the hardware has a tachometer: collected in the same
+pass as the temperatures and drawn in a strip of its own right under them. A
+fan reporting **0 rpm reads as `0 rpm`, never as "no data"**: unlike a
+temperature, zero is a real and important measurement.
 
 **Manual fan control**, where the hardware has a writable PWM. A speed you set
 expires on its own (30 minutes by default) and is handed straight back to the
 kernel if any sensor reaches your critical threshold, if the guard process
 dies, or on reboot. There is a minimum-speed floor so the page cannot be used
-to stall the fan.
+to stall the fan. While a manual speed is in force, the fan's card says so and
+until when.
 
 **Thermal setpoints on GL.iNet firmware.** Where the fan is run by GL's
 `gl_fan` daemon rather than the kernel governor, the Settings panel can set its
@@ -40,35 +49,38 @@ maximum lifts the stock 90 °C ceiling — up to 120 °C, with a confirmation pa
 90. Hidden entirely on every other router. See
 [Thermal setpoints](#thermal-setpoints-glinet-firmware).
 
-**CPU and memory**, live and over 30 days, on a fixed 0-100 % axis next to the
-temperature series — so *it was hot* can be told apart from *it was hot and
-working*. See [CPU and memory](#cpu-and-memory).
+**CPU and memory**, live and over the same 30 days — so *it was hot* can be
+told apart from *it was hot and working*. See [CPU and memory](#cpu-and-memory).
 
 **Watchdogs for the failures that are otherwise silent:**
 
 | Condition | What happens |
 |---|---|
-| Fan driven at ≥25 % duty reporting 0 rpm for two samples | syslog error, banner naming the fan |
+| Fan driven at ≥25 % duty reporting 0 rpm for two samples | an event marked as an error, and a banner naming the fan |
 | No sample recorded for ~40 minutes | banner saying how old the data is, and to check `crontab -l` |
-| A sensor crossing your warn/crit threshold | syslog line — crossings and recoveries only, never repeats |
+| A sensor crossing your warning or critical threshold | an event — crossings and recoveries only, never repeats |
 | Sensor or fan map no longer matching the recorded columns | banner, and the next flush rotates the old file aside |
 
-**A Status Overview widget** with a card per sensor and per fan. Its bars and
-readings take their colour from the active theme — read from a real LuCI
-progressbar at runtime rather than hardcoded — so they match whatever theme the
-router is wearing. The warm and critical colours stay fixed, because those
-carry meaning.
+**An event log that survives a reboot**, so a router that shut down from heat
+can still say so when it is back.
 
-**Configuration from the page**: warn and critical temperatures, how many rows
-to keep, the minimum manual fan speed, and the GL.iNet setpoints above.
-Everything else lives in `/etc/config/temp_history`.
+**Backup and restore** from the Settings panel or over SSH, and an export of
+every series for a spreadsheet. See
+[What survives what](#what-survives-what).
 
-The three panels above the cards — fan control, the event log, and settings —
-are collapsed until you want them:
+**A Status Overview widget** with a card per sensor and per fan.
+
+**The look of your theme, whichever it is.** Cards, buttons and forms are
+LuCI's own, and every colour is read off the theme that is active, light or
+dark, rather than built in. Amber and red keep their meaning. Checked with
+Bootstrap, Material, OpenWrt 2020, Footstrap and Aurora.
+
+Fan control, the event log and the settings are collapsed under the charts
+until you want them:
 
 ![Fan control, Events and Settings](docs/screenshots/panels.png)
 
-And the Status Overview widget, on the front page next to everything else:
+And the widget on the front page, next to everything else:
 
 ![The Status Overview widget](docs/screenshots/status-overview.png)
 
@@ -81,20 +93,24 @@ architecture-independent, so one file fits every target.
 
 ```sh
 # OpenWrt 25.12+ (apk)
-apk add --allow-untrusted ./luci-app-temp-history_1.0.0-r1_noarch.apk
+apk add --allow-untrusted ./luci-app-temp-history_1.2.1-r1_noarch.apk
 
 # OpenWrt 21.02 - 24.10 (opkg)
-opkg install ./luci-app-temp-history_1.0.0-1_all.ipk
+opkg install ./luci-app-temp-history_1.2.1-1_all.ipk
 ```
 
-Then open *Status → Temperature*. The first reading is taken immediately; the
-chart fills in over the following hours.
+Then open *Status → Realtime Graphs → Temperature*. The first reading is taken
+immediately; the charts fill in over the following hours.
+
+**Upgrading** is the same command with the newer file. History, sensor names
+and settings stay as they are, and you stay signed in. Reload the page once
+with Ctrl-Shift-R, so the browser does not go on showing the old one.
 
 To reinstall the *same* version with apk, remove it first — `apk` has no
 `--force-reinstall` (that was apk-tools 2):
 
 ```sh
-apk del luci-app-temp-history && apk add --allow-untrusted ./luci-app-temp-history_1.0.0-r1_noarch.apk
+apk del luci-app-temp-history && apk add --allow-untrusted ./luci-app-temp-history_1.2.1-r1_noarch.apk
 ```
 
 ### Build it yourself
@@ -117,13 +133,13 @@ cd <sdk> && make package/luci-app-temp-history/compile V=s
 ## How it works
 
 ```
-  cron */15                         cron 01:05 (or the UI button)
+  cron */15                  cron 01:05, a shutdown, or the button
       │                                   │
       ▼                                   ▼
   collect-temp-history.sh            flush-temp-history.sh
       │  reads sysfs                      │  RAM ──► flash
-      │  writes /tmp buffers              │  rotates on layout change
-      │  watchdogs ──► syslog             │  builds the daily rollup
+      │  writes /tmp buffers              │  adds a summary of each day
+      │  watchdogs ──► events             │  rotates on layout change
       ▼                                   ▼
   /tmp/*-buf.log ────────────────►  /root/website/*.tsv
                                           │
@@ -132,10 +148,16 @@ cd <sdk> && make package/luci-app-temp-history/compile V=s
             ubus (authenticated)                   get-temp-history.cgi
        luci.temp-status  (ucode, 22.03+)            read-only JSON + TSV
        luci.temp-history (shell, all)                       │
-                     └────────────────┬───────────────────  ┘
+                     └────────────────┬─────────────────────┘
                                       ▼
-                            Status → Temperature
+                    Status → Realtime Graphs → Temperature
 ```
+
+A normal night only appends what is new. Cutting a series back to `max_rows`
+means writing the whole file again, so that waits until it is a quarter over:
+about every eighth night with the default 30 days. A file that has to be
+replaced is written beside the old one, forced out to the flash, and only then
+put in its place.
 
 ### Files on the router
 
@@ -147,12 +169,16 @@ cd <sdk> && make package/luci-app-temp-history/compile V=s
 | `/root/website/fan-history.tsv` | fan RPM series |
 | `/root/website/sys-history.tsv` | CPU % and the two memory figures |
 | `/root/website/uptime-history.tsv` | uptime, for reboot detection |
-| `/root/website/temp-daily.tsv` | daily min/max/mean per sensor — **never trimmed** |
+| `/root/website/temp-daily.tsv` | lowest, highest and average of each day, per sensor and fan and for CPU and memory — **never trimmed** |
+| `/root/website/events.tsv` | the event log, the newest 500 or so |
+| `/root/website/temp-reset.conf`, `sys-reset.conf` | when a card's records were last cleared |
 | `/etc/config/temp_history` | configuration (a conffile: upgrades keep your edits) |
 | `/root/website/glfan-baseline/` | GL.iNet only, and only on a device with no `/rom`: the one-time factory snapshot |
-| `/usr/libexec/temp-history/` | collector, flush, fan control, setpoints, setup |
+| `/usr/libexec/temp-history/` | collector, flush, fan control, setpoints, backup, setup |
+| `/etc/init.d/temp-history` | not a daemon: writes the RAM buffers out when the router shuts down |
+| `/lib/upgrade/keep.d/luci-app-temp-history` | what a firmware upgrade has to keep |
 
-Both series carry a **schema header** naming the source of each column
+Temperatures and fans carry a **schema header** naming the source of each column
 (`#th1` for temperatures, `#fh1` for fans). Before appending, the header is
 compared against the live map; if they differ the old file is rotated aside
 rather than appended to, because mixing two column layouts in one file
@@ -174,7 +200,116 @@ rm /root/website/temp-sensors.conf
 
 Sensor names are yours to change: edit the second column of
 `temp-sensors.conf`. Lines starting with `#` are skipped, so a sensor can be
-commented out without shifting the columns after it.
+commented out without shifting the columns after it. The cards leave out the
+word "Temp" at the end of a name; on a page about temperatures it only pushes
+the part that tells them apart out of view.
+
+### Dates before the clock is set
+
+Most routers have no battery clock. They start at some older date and jump to
+the right one when NTP answers. Readings taken in between are corrected as soon
+as that happens, and the nightly flush waits for it.
+
+---
+
+## What survives what
+
+| | 15-minute history, daily summary, events, settings |
+|---|---|
+| Reboot or shutdown | everything: the readings still in RAM are written out on the way down |
+| Power cut or crash | everything up to the last flush, so at worst the readings since 01:05 |
+| Firmware upgrade, *keep settings* ticked | everything on flash. Press **Flush to Flash** first, because an upgrade does not go through a normal shutdown, and install the package again afterwards |
+| Removing the package | the data stays in `/root/website`, and a later install goes on from there |
+| Factory reset | nothing. Make a backup first |
+
+### Backup and restore
+
+*Settings → Backup and export* has both. The file is a plain `.tar.gz` with
+every series, the events, the sensor list and the settings. Over SSH, or in a
+script that sets a router up again after a reset:
+
+```sh
+sh /usr/libexec/temp-history/setup.sh backup  /tmp/temp-history-backup.tar.gz
+sh /usr/libexec/temp-history/setup.sh restore /tmp/temp-history-backup.tar.gz
+```
+
+**Restoring adds, it does not replace.** Readings made since the reset stay,
+and the backup is filled in around them. Restoring the same file twice adds
+nothing the second time.
+
+**The sensors may have moved.** A new firmware can number its hwmon devices
+differently. If everything on the backup's sensor list exists on this router,
+that list is used again, with your names. If not, this router's own list stays,
+and each sensor is looked up in the backup by path, then by name. Only when not
+a single one can be found is the backup refused.
+
+The GL.iNet setpoints are left out on purpose: they describe what was changed
+in the firmware the backup was made on.
+
+---
+
+## Long-term view
+
+Every night the flush adds one line per sensor and day to `temp-daily.tsv`:
+lowest, highest, average, and how many readings it was made from. That file is
+never cut back. With five sensors and a fan a year of it is about 150 KB.
+
+*1y* and, once there is more than a year, *All* show it: the average as a line,
+the day's range as the shade around it, and the highest reading ever recorded
+for each sensor. Pointing at a day the router was partly off says how many of
+its 96 readings there are.
+
+Since 1.2.0 the fans, CPU and memory are summarised too, and that is the part
+to watch on a router with a fan. The fan holds the temperature, so dust or a
+tired bearing should show up as **more rpm for the same degrees** long before it
+shows up as degrees. The first flush after upgrading fills them in for the days
+still in the 15-minute history; days before that have temperatures only.
+
+---
+
+## Export and Home Assistant
+
+*Settings → Backup and export* links every series as a tab-separated table,
+readings still in RAM included. The addresses work from a script as well:
+
+```sh
+wget -O temps.tsv 'http://192.168.1.1/cgi-bin/get-temp-history.cgi?export=temp'
+# also: fan, sys, uptime, daily
+```
+
+`?live=1` returns just the current readings as a small JSON object, without a
+login. Home Assistant can poll it with nothing installed on either side:
+
+```yaml
+# configuration.yaml
+rest:
+  - resource: "http://192.168.1.1/cgi-bin/get-temp-history.cgi?live=1"
+    scan_interval: 60
+    sensor:
+      - name: "Router CPU"
+        unique_id: router_cpu_temperature
+        value_template: "{{ value_json.current[value_json.sensors.index('CPU Temp')] }}"
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state_class: measurement
+      - name: "Router fan"
+        unique_id: router_fan_speed
+        value_template: "{{ value_json.fan_rpm[0] }}"
+        unit_of_measurement: "rpm"
+        state_class: measurement
+      - name: "Router memory used"
+        unique_id: router_memory_used
+        value_template: "{{ value_json.sys_now.mem }}"
+        unit_of_measurement: "%"
+        state_class: measurement
+```
+
+`CPU Temp` is the name in `temp-sensors.conf`; open the address in a browser to
+see yours. Leave out the fan if the router has none. If the web interface
+redirects to https, use `https://` and add `verify_ssl: false`.
+
+That is also the way to get a notification on a phone: from an automation
+there, with no password for anything stored on the router.
 
 ---
 
@@ -186,19 +321,26 @@ uci show temp_history
 
 | Option | Default | Meaning |
 |---|---|---|
-| `warn_temp` | 65 | amber on the cards, dashed line on the chart, syslog notice on crossing |
-| `crit_temp` | 80 | red, syslog **error**, and the fan failsafe threshold |
-| `max_rows` | 2880 | rows kept in the 15-minute series (2880 = 30 days) |
+| `warn_temp` | 65 | amber on the cards, dashed line on the chart, an event on crossing |
+| `crit_temp` | 80 | red, an event marked as an error, and the fan failsafe threshold |
+| `max_rows` | 2880 | how far back the 15-minute history goes: 96 rows a day, so 2880 is 30 days |
 | `cgi_write` | auto | who may flush/reset over the unauthenticated CGI — see below |
 | `fan_control` | 1 | 0 disables manual fan control entirely |
 | `fan_min_percent` | 25 | floor for a manual speed, so the page cannot stall the fan |
 | `fan_override_minutes` | 30 | how long a manual speed lasts before the kernel takes over |
-| `glfan_ui_patch` | 0 | GL.iNet only: also rewrite GL's admin web-UI bundles — see below |
+| `glfan_ui_patch` | 0 | GL.iNet only: also rewrite GL's admin web-UI bundles, which GL firmware 4.11 needs — see below |
 | `glfan_min` / `glfan_max` | — | written by the page: the setpoint band last applied |
 
 `warn_temp`, `crit_temp`, `max_rows` and `fan_min_percent` are editable from
 the Settings panel on the page, as are the GL.iNet setpoints. `cgi_write`
 deliberately is not: it is a security setting, not a preference.
+
+After crossing a threshold a sensor counts as recovered once it is 2 °C below
+it. A sensor sitting right on the line used to fill the event log on its own.
+
+The page takes at most 8640 rows, which is 90 days. Every opening of the page
+reads all of them, and for anything further back there is the
+[long-term view](#long-term-view).
 
 ### Choosing `fan_min_percent`
 
@@ -230,16 +372,21 @@ behind it**. That shapes the whole design:
 
 - **Reads** go through the CGI. It serves sensor data and history, nothing
   else, and sets no CORS headers — same-origin only.
-- **Writes** (flush, reset min/max, fan control) go over **ubus**, which LuCI
-  authenticates: `luci.temp-status` (a ucode plugin, OpenWrt 22.03+) and
+- **Writes** (flush, reset min/max, fan control, restoring a backup) go over
+  **ubus**, which LuCI authenticates: `luci.temp-status` (a ucode plugin, OpenWrt 22.03+) and
   `luci.temp-history` (an rpcd *shell* plugin, which works on 21.02 too).
 - **Fan control has no CGI route at all.** Writing `pwm_enable` is not
   something an unauthenticated endpoint should be able to do.
 - **Events have no CGI route either**, and for a reason that is about reading
-  rather than writing: `getEvents` returns lines from the **system log**, which
-  is the one place on a router where unrelated daemons write text nobody
+  rather than writing: `getEvents` also returns lines from the **system log**,
+  which is the one place on a router where unrelated daemons write text nobody
   audited. Serving that from an unauthenticated endpoint would be a window into
   the whole machine, not just into this app.
+- **A backup is only made for someone who is signed in**, and the file that
+  comes back is not trusted. Its members are read by name, one at a time, and
+  nothing in it is unpacked. Rows have to be numbers, a fan entry has to point
+  at a PWM file under `/sys`, and only known settings are taken over. A LuCI
+  user with read-only access can download one but not restore it.
 - The CGI's `?flush=1` / `?reset=N` are a **break-glass route**, and honest
   about it: with `cgi_write=auto` (the default) they refuse whenever either
   ubus object answers — i.e. whenever rpcd is working. They open only if rpcd
@@ -273,16 +420,15 @@ page says so rather than presenting a setting that silently reverts.
 
 ## CPU and memory
 
-A **System** box below the fan chart: three live tiles updated on the
-60-second poll, and a 15-minute history chart on a fixed 0-100 % axis beside
-the temperature series, so *it was hot* can be told apart from *it was hot and
-working*.
+Three cards next to the sensors, updated once a minute, and a chart on a fixed
+0-100 % axis right under the temperatures, over the same stretch of time — so
+*it was hot* can be told apart from *it was hot and working*.
 
 **CPU is a delta, not a reading.** `/proc/stat` counts jiffies since boot, so a
 percentage only exists relative to an earlier sample. The history line is the
 average utilisation across each 15-minute window — the same window the
 temperature next to it was measured in, which is the whole point. Brief spikes
-average away; the live tiles are what catch those.
+average away; the cards are what catch those.
 
 The baseline lives in `/tmp` on purpose: the counters reset at boot and so does
 `/tmp`, so a reboot can never produce a delta against a pre-reboot baseline.
@@ -296,7 +442,7 @@ near full on any healthy router, because a kernel with spare memory caches with
 it. The second only means something next to the first.
 
 Recorded in its own `sys-history.tsv` — nothing about the temperature series
-changes, and a router that has never collected any simply gets no box.
+changes, and a router that has never collected any simply gets no chart.
 
 ## Thermal setpoints (GL.iNet firmware)
 
@@ -336,7 +482,13 @@ for half an hour, and the Settings panel now offers both.
 > page moves the slider to 55–90 and updates its info line, with **no bundle
 > patching whatsoever**. GL's page reads that value from its own feature
 > payload, so the system half is the whole solution for widening the floor.
-> Leave `glfan_ui_patch` at 0.
+> Leave `glfan_ui_patch` at 0 there.
+>
+> **GL.iNet firmware 4.11 is different.** Its admin page no longer reads the
+> value from anywhere: the range is written into the page itself. The setting
+> still takes effect and GL's phone app shows it, but the slider in GL's web
+> page only follows with `glfan_ui_patch=1`. Confirmed on a GL-BE14000 with
+> 4.11.0 beta1.
 >
 > Patching `gl_util.sh` as well — which the system half also does — is what
 > makes it survive `fan_init` re-provisioning, since `fan_init` otherwise
@@ -344,7 +496,7 @@ for half an hour, and the Settings panel now offers both.
 >
 > The **maximum** is the one thing that genuinely needs the web-UI patch:
 > `maximumTemperature:()=>90` is a literal in the bundle with no UCI input. If
-> 55–90 is enough range for you, you never need to enable it.
+> 55–90 is enough range for you, you never need to enable it on 4.9.1.
 
 Fan-On and Warning are carried through unchanged and clamped into the new band
 only when the band would otherwise exclude them — `Minimum ≤ Fan-On ≤ Maximum`
@@ -365,7 +517,8 @@ The system half is what changes cooling. The web-UI half rewrites GL's own
 minified admin bundles so *its* slider shows the widened range; it changes
 nothing about the fan, it is undone by any firmware upgrade, and it is the
 risky half. Turn it on only if you also drive the fan from GL's admin page,
-where an un-widened slider snaps a setpoint above 90 back down.
+where an un-widened slider snaps a setpoint outside its range back into it. The
+Settings panel has a checkbox for it, or:
 
 ```sh
 uci set temp_history.main.glfan_ui_patch=1; uci commit temp_history
@@ -499,10 +652,18 @@ renumbered the hwmon devices. The collector warns about this hourly in
 the page you are looking at, and turns amber if the router is running a
 different one — that is a cached page, so reload with Ctrl-Shift-R.
 
+**"Flush postponed".** The router's clock is still behind the newest reading on
+flash, usually because NTP has not answered since it started. The readings stay
+in RAM and are saved under the right date once it has.
+
+**The ubus backend did not answer.** rpcd only looks for new methods when it
+starts: `/etc/init.d/rpcd reload`. The install does this by itself.
+
 **Check what the router thinks is happening:**
 
 ```sh
-logread -e temp-history                                   # watchdog events
+/usr/libexec/temp-history/events.sh                       # the event log as JSON
+logread -e temp-history                                   # and in the system log
 /usr/libexec/temp-history/fan-control.sh status           # fan state as JSON
 GATEWAY_INTERFACE=CGI/1.1 REQUEST_METHOD=GET QUERY_STRING="" \
   /www/cgi-bin/get-temp-history.cgi | tr -d '\r' | sed '1,/^$/d' | head -c 400
@@ -517,18 +678,22 @@ payload.
 ## Tests
 
 The suite is **not published** — it lives outside this repository, alongside
-the fixtures and firmware transcripts it needs. Around 577 checks: shell
-suites against simulated sysfs and firmware trees, the frontend under jsdom,
-the ucode backend against a real ucode interpreter, and a linter for two awk
-mistakes that pass on a development machine and fail on a router.
+the fixtures and firmware transcripts it needs. Around 1300 checks: shell
+suites against simulated sysfs and firmware trees, on the BusyBox of 21.02 as
+well as that of 25.12; the frontend under jsdom; the ucode backend against a
+real ucode interpreter; the package built and upgraded with real apk-tools; and
+a linter for awk mistakes that pass on a development machine and fail on a
+router.
 
-Two things it takes seriously, both learned the hard way:
+Three things it takes seriously, all learned the hard way:
 
 - **Test doubles must reproduce the real thing's behaviour, not its
   documentation.** A jsdom stub that quietly dropped `null` children let the
   suite pass while the page printed the word "null" three times.
 - **Assert what the user sees.** Checking that the right request went out is
   not the same as checking that the button reported success.
+- **A check that cannot fail is worse than none.** Each one that matters has
+  been seen to fail, by breaking the thing it checks.
 
 ---
 

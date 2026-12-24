@@ -11,8 +11,8 @@
 #           offers it without ceremony.
 #
 #   all     Sets every series aside as well: temperatures, fan, CPU/memory,
-#           uptime and the rollup. Nothing rebuilds these. This is the one
-#           irreversible action in the package.
+#           uptime, the rollup and the event log. Nothing rebuilds these. This
+#           is the one irreversible action in the package.
 #
 # NOTHING IS DELETED. Each file is renamed to <name>.<timestamp>.old, exactly
 # as flush-temp-history.sh already does when a sensor set changes ("previous
@@ -34,13 +34,16 @@ UPTIME_FILE="$DATA_DIR/uptime-history.tsv"
 FAN_FILE="$DATA_DIR/fan-history.tsv"
 SYS_FILE="$DATA_DIR/sys-history.tsv"
 DAILY_FILE="$DATA_DIR/temp-daily.tsv"
+EVENT_FILE="$DATA_DIR/events.tsv"
 RESET_FILE="$DATA_DIR/temp-reset.conf"
 SYS_RESET_FILE="$DATA_DIR/sys-reset.conf"
 BUF_FILE="/tmp/temp-history-buf.log"
 UPTIME_BUF="/tmp/uptime-history-buf.log"
 FAN_BUF="/tmp/fan-history-buf.log"
 SYS_BUF="/tmp/sys-history-buf.log"
+EVENT_BUF="/tmp/temp-history-events.log"
 LOCK_DIR="/tmp/temp-history-flush.lock"
+LOG_EVENT="/usr/libexec/temp-history/log-event.sh"
 
 SCOPE="${1:-}"
 case "$SCOPE" in
@@ -56,7 +59,16 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
   printf '{"status":"busy","error":"a flush is running, try again shortly"}\n' >&3
   exit 0
 fi
-trap 'rmdir "$LOCK_DIR" 2>/dev/null' EXIT INT TERM HUP
+trap 'rmdir "$LOCK_DIR" 2>/dev/null' EXIT
+trap 'exit 1' INT TERM HUP
+
+event() {  # event <level> <message>
+  if [ -f "$LOG_EVENT" ]; then
+    sh "$LOG_EVENT" "$1" "$2"
+  else
+    logger -t temp-history -p "daemon.$1" "$2"
+  fi
+}
 
 STAMP=$(date +%Y%m%d%H%M%S)
 ROTATED=""
@@ -86,10 +98,16 @@ rotate() {
     N_ROT=$(( N_ROT + 1 ))
     [ -n "$ROTATED" ] && ROTATED="$ROTATED,"
     ROTATED="$ROTATED\"$(jstr "$1.$STAMP.old")\""
-    logger -t temp-history -p daemon.warning \
-      "reset ($SCOPE): $1 set aside as $1.$STAMP.old ($_n rows)"
+    event warning "reset ($SCOPE): $1 set aside as $1.$STAMP.old ($_n rows)"
   fi
 }
+
+# The event log goes first, and what is still in RAM with it: the lines this
+# writes next say where everything went, and belong to the new log.
+if [ "$SCOPE" = "all" ]; then
+  rm -f "$EVENT_BUF" "$EVENT_BUF".[0-9]* 2>/dev/null
+  rotate "$EVENT_FILE"
+fi
 
 rotate "$DAILY_FILE"
 

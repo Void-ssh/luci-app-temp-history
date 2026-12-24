@@ -6,6 +6,8 @@
 'require request';
 'require rpc';
 'require uci';
+'require fs';
+'require ui';
 
 // Stamped at package time by tools/build-ipk.sh. Left as the raw token in the
 // source tree, so a file that was edited in place on a router and never
@@ -13,548 +15,382 @@
 const PKG_VERSION_RAW = '@@PKG_VERSION@@';
 const PKG_VERSION = (PKG_VERSION_RAW.indexOf('@@') === 0) ? 'dev' : PKG_VERSION_RAW;
 
-document.head.append(E('style', { type: 'text/css' }, `
-  :root {
-    --th-good:    #46a3d1;
-    --th-warn:    #c87f0a;
-    --th-hot:     #b5261e;
-    --th-hi-clr:  #b5261e;
-    --th-lo-clr:  #2471a3;
-    --th-avg-clr: #6c757d;
-    --th-label:   #222;
-    --th-dim:     #888;
-    --th-text:    #222;
-    --th-bar-start: #46a3d1;
-    --th-bar-end:   #4fc3c7;
-    --th-border:  rgba(0,0,0,0.12);
-    --th-tip-bg:  #fff;
-    --th-sel-bg:  rgba(80,130,255,0.12);
-    --th-sel-bd:  rgba(80,130,255,0.45);
+// ── Styles ────────────────────────────────────────────────────────────────
+// Only what LuCI has no building block for. The cards, headings, buttons,
+// fields and warnings on this page are LuCI's own classes, so every theme
+// draws them the way it draws its other pages. The colours are the theme's as
+// well: readTheme() below measures them and sets the --th-* values.
+//
+// Part of the page instead of being appended to <head>: some themes change
+// pages without reloading, and a sheet in <head> would outlive this one.
+const STYLE = `
+  .th-root button.th-plain {
+    -webkit-appearance: none; appearance: none;
+    width: auto; height: auto; min-width: 0; min-height: 0; margin: 0;
+    border: 0; box-shadow: none; background: none; text-shadow: none;
+    color: inherit; font: inherit; line-height: 1.5;
+    letter-spacing: normal; text-transform: none; cursor: pointer;
   }
-  /* Themes that signal dark mode explicitly (Bootstrap, Material, Aurora)
-     set data-darkmode. Themes that do not are covered by the media query
-     below, which is scoped so an explicit data-darkmode="false" still wins. */
-  @media (prefers-color-scheme: dark) {
-    :root:not([data-darkmode="false"]) {
-      --th-good:    #009890;
-      --th-warn:    #e67e22;
-      --th-hot:     #e74c3c;
-      --th-hi-clr:  #e74c3c;
-      --th-lo-clr:  #64b5f6;
-      --th-avg-clr: #adb5bd;
-      --th-label:   #e8e8e8;
-      --th-dim:     #888;
-      --th-text:    #e8e8e8;
-      --th-bar-start: #00a199;
-      --th-bar-end:   #065f46;
-      --th-border:  rgba(255,255,255,0.08);
-      --th-tip-bg:  #1e2230;
-      --th-sel-bg:  rgba(80,130,255,0.15);
-      --th-sel-bd:  rgba(80,130,255,0.55);
-    }
+  .th-root button.th-plain:focus-visible, .th-panel > summary:focus-visible {
+    outline: 2px solid var(--th-accent); outline-offset: 2px;
   }
-  :root[data-darkmode="true"] {
-    --th-good:    #009890;
-    --th-warn:    #e67e22;
-    --th-hot:     #e74c3c;
-    --th-hi-clr:  #e74c3c;
-    --th-lo-clr:  #64b5f6;
-    --th-avg-clr: #adb5bd;
-    --th-label:   #e8e8e8;
-    --th-dim:     #888;
-    --th-text:    #e8e8e8;
-    --th-bar-start: #00a199;
-    --th-bar-end:   #065f46;
-    --th-border:  rgba(255,255,255,0.08);
-    --th-tip-bg:  #1e2230;
-    --th-sel-bg:  rgba(80,130,255,0.15);
-    --th-sel-bd:  rgba(80,130,255,0.55);
+
+  /* ── Title ─────────────────────────────────────────────────────────── */
+  .th-title { display: flex; align-items: center; gap: .4em; }
+  .th-title-icon { display: inline-flex; flex: none; color: var(--th-accent); }
+  .th-root .th-descr {
+    display: flex; flex-wrap: wrap; align-items: center; gap: .8em 2em;
+    margin-bottom: var(--th-gap);
   }
-  .th-desc     { color: var(--th-dim) !important; font-size: 0.85rem; }
-  .th-status-bar {
-    font-size: 0.68rem;
-    color: var(--th-dim);
-    font-family: monospace;
-    margin-bottom: 0.75rem;
-    letter-spacing: 0.5px;
+  .th-about { flex: 1 1 26em; min-width: 0; }
+  .th-status { margin-top: .15em; }
+  .th-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .6em; }
+  /* Not every theme expects a link to be one of its buttons. */
+  .th-root a.th-export { color: var(--th-button); text-decoration: none; }
+  .th-age-stale { color: var(--th-warn); font-weight: 700; }
+
+  /* One rhythm between all the cards, whatever the theme gives its own. */
+  .th-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--th-gap); }
+  .th-root .th-body .cbi-section { margin: 0; min-width: 0; }
+  .th-body > .alert-message { margin: 0; white-space: pre-line; }
+  /* For a theme that puts no frame around its sections. */
+  .th-bare .th-body > .cbi-section, .th-bare .th-cards > .cbi-section {
+    border: 1px solid var(--th-line); border-radius: var(--th-radius); padding: 1.1em;
   }
-  .th-status-bar a, .th-status-bar button.th-flush-btn {
-    color: var(--th-good);
-    cursor: pointer;
-    text-decoration: underline;
-    background: none;
-    border: none;
-    font: inherit;
-    letter-spacing: inherit;
-    padding: 0;
-  }
-  .th-status-bar button.th-flush-btn:hover { opacity: 0.8; }
-  .th-status-bar button.th-flush-btn:focus-visible,
-  .th-legend-item:focus-visible,
-  .th-range-btn:focus-visible,
-  .th-reset-minmax:focus-visible,
-  .th-reset-zoom:focus-visible {
-    outline: 2px solid var(--th-good);
-    outline-offset: 2px;
-  }
+
+  /* ── The readings ──────────────────────────────────────────────────── */
   .th-cards {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(140px, 170px));
-    gap: 0.5rem;
-    margin-bottom: 0.75rem;
+    display: grid; gap: calc(var(--th-gap) * .6);
+    grid-template-columns: repeat(auto-fill, minmax(9.5em, 1fr));
   }
-  .th-card {
-    position: relative;
-    border: 1px solid var(--th-border);
-    border-radius: 10px;
-    padding: 0.75rem 0.9rem 0.65rem;
-    transition: border-color 0.3s;
-    background: rgba(128,128,128,0.04);
-  }
-  .th-card.th-warm { border-color: rgba(200,127,10,0.45); }
-  .th-card.th-hot  {
-    border-color: rgba(231,76,60,0.55);
-    box-shadow: 0 0 8px rgba(231,76,60,0.12);
-  }
+  .th-root .th-cards > .th-card { position: relative; padding: .8em .75em .75em; }
+  .th-card.th-warm { outline: 1px solid var(--th-warn); outline-offset: -1px; }
+  .th-card.th-hot  { outline: 2px solid var(--th-hot);  outline-offset: -2px; }
   .th-label {
-    font-size: 0.6rem;
-    text-transform: uppercase;
-    letter-spacing: 1.4px;
-    color: var(--th-label);
-    margin-bottom: 0.3rem;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    color: var(--th-dim); font-size: .95em; font-weight: 600; line-height: 1.35;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
-  .th-label-text { display: none; }
+  .th-now { display: flex; align-items: center; gap: .7em; margin: .2em 0 .45em; }
   .th-val {
-    font-size: 1.6rem;
-    font-weight: 700;
-    line-height: 1.1;
-    font-family: monospace;
-    color: var(--th-good);
-    transition: color 0.3s;
+    flex: none; font-size: 1.9em; font-weight: 700; line-height: 1.15;
+    color: var(--th-ink); transition: color .3s;
   }
   .th-val.th-c-warn { color: var(--th-warn); }
-  .th-val.th-c-hot  { color: var(--th-hot);  }
-  .th-unit {
-    font-size: 0.78rem;
-    font-weight: 400;
-    color: var(--th-label);
-    margin-left: 2px;
+  .th-val.th-c-hot  { color: var(--th-hot); }
+  .th-unit { margin-left: .25em; font-size: .5em; font-weight: 600; color: var(--th-dim); }
+  /* The last 24 hours, in the colour the reading has in its chart. */
+  .th-spark { position: relative; flex: 1 1 0; min-width: 2.2em; height: 1.9em; margin-right: 2px; color: var(--th-mark); }
+  .th-spark svg { position: absolute; left: 0; top: 0; width: 100%; height: 100%; overflow: visible; }
+  .th-spark path {
+    fill: none; stroke: currentColor; stroke-width: 1.5;
+    stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke;
   }
-  .th-bar {
-    height: 3px;
-    background: rgba(128,128,128,0.12);
-    border-radius: 99px;
-    overflow: hidden;
-    margin: 0.35rem 0 0.45rem;
+  .th-spark i {
+    position: absolute; right: -2px; width: 5px; height: 5px; margin-top: -2.5px;
+    border-radius: 50%; background: currentColor;
   }
+  .th-bar { height: 4px; border-radius: 9px; background: var(--th-track); overflow: hidden; }
   .th-bar-fill {
-    height: 100%;
-    border-radius: 99px;
-    transition: width 0.6s ease, background 0.3s;
-    background: linear-gradient(to right, var(--th-bar-start), var(--th-bar-end));
+    height: 100%; border-radius: 9px; background: var(--th-bar);
+    transition: width .6s ease;
   }
-  .th-stat {
-    font-size: 0.65rem;
-    color: var(--th-text);
-    line-height: 1.85;
-    white-space: nowrap;
-    font-family: monospace;
+  .th-warm .th-bar-fill { background: var(--th-warn); }
+  .th-hot  .th-bar-fill { background: var(--th-hot); }
+  .th-stats {
+    display: grid; grid-template-columns: auto auto minmax(0, 1fr); gap: 0 .35em;
+    margin-top: .65em; font-size: .83em; line-height: 1.55; white-space: nowrap;
+    font-variant-numeric: tabular-nums;
   }
-  .th-arrow-hi  { color: var(--th-hi-clr); font-weight: 700; }
-  .th-arrow-lo  { color: var(--th-lo-clr); font-weight: 700; }
-  .th-arrow-avg { color: var(--th-avg-clr); }
-  .th-stat-ts   { color: var(--th-dim); margin-left: 4px; }
-  .th-chart-box {
-    border: 1px solid var(--th-border);
-    border-radius: 10px;
-    padding: 0.75rem 0.9rem 0.5rem;
-    background: rgba(128,128,128,0.04);
-    margin-bottom: 0.75rem;
+  .th-stat { display: contents; }
+  .th-stat strong { font-weight: 600; text-align: right; }
+  .th-stat-ts { color: var(--th-dim); text-align: right; overflow: hidden; text-overflow: ellipsis; }
+  .th-arrow-hi  { color: var(--th-hot); }
+  .th-arrow-lo  { color: var(--th-cool); }
+  .th-arrow-av, .th-arrow-md { color: var(--th-dim); }
+  .th-loud strong { color: var(--th-warn); }
+  .th-root button.th-reset-minmax {
+    position: absolute; top: .5em; right: .5em; width: 1.8em; height: 1.8em; line-height: 1;
+    border-radius: var(--th-round); background: var(--th-card); color: var(--th-dim);
+    opacity: 0; transition: opacity .15s, color .15s;
   }
-  .th-chart-label {
-    font-size: 0.6rem;
-    text-transform: uppercase;
-    letter-spacing: 2px;
-    color: var(--th-dim);
-    font-family: monospace;
-    margin-bottom: 0.4rem;
-  }
-  .th-canvas-wrap {
-    position: relative;
-    height: 200px;
-    cursor: crosshair;
-  }
-  .th-canvas-wrap canvas { width:100%!important; height:100%!important; display:block; }
-  .th-reset-zoom {
-    position: absolute;
-    top: 6px;
-    right: 6px;
-    display: none;
-    padding: 3px 9px;
-    font-size: 0.65rem;
-    font-family: monospace;
-    background: var(--th-tip-bg);
-    border: 1px solid var(--th-border);
-    border-radius: 6px;
-    color: var(--th-good);
-    cursor: pointer;
-    opacity: 0.9;
-    z-index: 10;
-  }
-  .th-reset-zoom:hover { opacity: 1; }
-  .th-legend {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 12px;
-    margin-top: 8px;
-  }
-  .th-legend-item {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 0.65rem;
-    color: var(--th-text);
-    font-family: monospace;
-    cursor: pointer;
-    user-select: none;
-    opacity: 1;
-    transition: opacity 0.2s;
-    background: none;
-    border: none;
-    padding: 0;
-    letter-spacing: inherit;
-  }
-  .th-legend-item.th-hidden { opacity: 0.38; }
-  .th-legend-dot {
-    width: 9px; height: 9px;
-    border-radius: 50%;
-    flex-shrink: 0;
-  }
-  .th-tooltip {
-    position: fixed;
-    pointer-events: none;
-    display: none;
-    background: var(--th-tip-bg);
-    border: 1px solid var(--th-border);
-    border-radius: 8px;
-    padding: 7px 11px;
-    font-family: monospace;
-    font-size: 11.5px;
-    color: var(--th-text);
-    z-index: 9999;
-    box-shadow: 0 4px 20px rgba(0,0,0,.18);
-    white-space: nowrap;
-    line-height: 1.75;
-  }
-  .th-uptime-wrap {
-    position: relative;
-    height: 100px;
-    cursor: crosshair;
-  }
-  .th-uptime-wrap canvas { width:100%!important; height:100%!important; display:block; }
-  .th-range-btns {
-    display: flex;
-    gap: 6px;
-    margin-bottom: 0.55rem;
-  }
-  .th-range-btn {
-    font-size: 0.62rem;
-    font-family: monospace;
-    letter-spacing: 0.8px;
-    padding: 3px 10px;
-    border-radius: 6px;
-    border: 1px solid var(--th-border);
-    background: rgba(128,128,128,0.06);
-    color: var(--th-dim);
-    cursor: pointer;
-    transition: background 0.15s, color 0.15s, border-color 0.15s;
-  }
-  .th-range-btn:hover { color: var(--th-text); border-color: var(--th-good); }
-  .th-range-btn.th-active {
-    background: rgba(0,152,144,0.12);
-    color: var(--th-good);
-    border-color: var(--th-good);
-  }
-  .th-reset-minmax {
-    position: absolute;
-    top: 0.5rem;
-    right: 0.55rem;
-    font-size: 0.62rem;
-    font-family: monospace;
-    padding: 1px 4px;
-    border-radius: 4px;
-    border: 1px solid var(--th-border);
-    background: rgba(0,0,0,0.25);
-    color: var(--th-dim);
-    cursor: pointer;
-    opacity: 0;
-    transition: opacity 0.18s, color 0.15s, border-color 0.15s;
-  }
-  .th-card:hover .th-reset-minmax,
-  .th-reset-minmax:focus-visible { opacity: 0.75; }
-  .th-banner {
-    border: 1px solid rgba(200,127,10,0.5);
-    background: rgba(200,127,10,0.10);
-    color: var(--th-text);
-    border-radius: 8px;
-    padding: 0.6rem 0.8rem;
-    font-size: 0.72rem;
-    line-height: 1.6;
-    margin-bottom: 0.75rem;
-  }
-  .th-banner strong { color: var(--th-warn); }
-  .th-export {
-    font-size: 0.7rem; text-decoration: none; color: var(--th-good);
-    border: 1px solid var(--th-good); border-radius: 3px; padding: 1px 6px;
-    opacity: 0.85;
-  }
-  .th-export:hover { opacity: 1; }
-  /* The banner can carry more than one message, one per line. */
-  .th-banner { white-space: pre-line; }
-  .th-settings { margin-bottom: 0.75rem; }
-  .th-settings summary {
-    font-size: 0.6rem;
-    text-transform: uppercase;
-    letter-spacing: 2px;
-    color: var(--th-dim);
-    font-family: monospace;
-    cursor: pointer;
-    padding: 0.2rem 0;
-  }
-  .th-settings summary:focus-visible { outline: 2px solid var(--th-good); outline-offset: 2px; }
-  .th-settings-body {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-end;
-    gap: 12px;
-    border: 1px solid var(--th-border);
-    border-radius: 10px;
-    background: rgba(128,128,128,0.04);
-    padding: 0.7rem 0.9rem;
-    margin-top: 0.4rem;
-  }
-  .th-field { display: flex; flex-direction: column; gap: 3px; }
-  .th-field label {
-    font-size: 0.6rem;
-    text-transform: uppercase;
-    letter-spacing: 1.2px;
-    color: var(--th-dim);
-    font-family: monospace;
-  }
-  .th-field input {
-    width: 7rem;
-    font-family: monospace;
-    font-size: 0.8rem;
-    padding: 3px 6px;
-    border-radius: 6px;
-    border: 1px solid var(--th-border);
-    background: rgba(128,128,128,0.06);
-    color: var(--th-text);
-  }
-  .th-save {
-    font-size: 0.68rem;
-    font-family: monospace;
-    letter-spacing: 0.8px;
-    padding: 5px 14px;
-    border-radius: 6px;
-    border: 1px solid var(--th-good);
-    background: rgba(0,152,144,0.12);
-    color: var(--th-good);
-    cursor: pointer;
-  }
-  .th-save[disabled] { opacity: 0.5; cursor: default; }
-  .th-save:focus-visible { outline: 2px solid var(--th-good); outline-offset: 2px; }
-  .th-settings-msg { font-size: 0.68rem; font-family: monospace; color: var(--th-dim); }
-  /* Thermal setpoints. Full width inside the settings body and separated by a
-     rule, because it configures a different thing from the fields above it:
-     those are this package's own preferences, these rewrite the firmware's
-     fan controller. */
-  .th-setp {
-    width: 100%;
-    border-top: 1px solid var(--th-border);
-    margin-top: 4px;
-    padding-top: 0.7rem;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-end;
-    gap: 12px;
-  }
-  .th-setp-head {
-    width: 100%;
-    font-size: 0.6rem;
-    text-transform: uppercase;
-    letter-spacing: 1.6px;
-    color: var(--th-dim);
-    font-family: monospace;
-  }
-  .th-setp-ro {
-    font-size: 0.68rem;
-    font-family: monospace;
-    color: var(--th-dim);
-    padding-bottom: 4px;
-  }
-  .th-setp-ro strong { color: var(--th-text); font-weight: 600; }
-  .th-setp-ro em { font-style: normal; color: var(--th-warn); opacity: 0.85; }
-  .th-setp-check {
-    display: flex; align-items: center; gap: 6px;
-    font-size: 0.68rem; font-family: monospace; color: var(--th-text);
-    padding-bottom: 4px; cursor: pointer;
-  }
-  .th-setp-danger {
-    border-color: var(--th-hot);
-    background: rgba(181,38,30,0.10);
-    color: var(--th-hot);
-  }
-  .th-setp-note {
-    width: 100%;
-    font-size: 0.64rem;
-    line-height: 1.7;
-    font-family: monospace;
-    color: var(--th-dim);
-    white-space: pre-line;
-  }
-  .th-setp-note strong { color: var(--th-warn); }
-  /* Device / firmware line at the foot of the page. Sits above LuCI's own
-     "Powered by" footer and reads as a quieter sibling of it. */
-  .th-title { display: flex; align-items: center; gap: 9px; }
-  .th-title-icon {
-    display: inline-flex; align-items: center;
-    color: var(--th-good);
-    flex: 0 0 auto;
-  }
-  .th-title-icon svg { display: block; }
-  /* The system cards sit in the same row as the sensors and share their
-     styling; they only differ in having no min/max/avg rows to show. */
-  .th-card-sys .th-bar { margin-bottom: 0; }
-  .th-device {
-    margin: 0.9rem 0 0.2rem;
-    padding-top: 0.6rem;
-    border-top: 1px solid var(--th-border);
-    font-family: monospace;
-    font-size: 0.66rem;
-    line-height: 1.9;
-    text-align: right;
-    color: var(--th-dim);
-    word-break: break-word;
-  }
-  .th-dev-model { color: var(--th-good); font-weight: 600; letter-spacing: 0.3px; }
-  .th-dev-key   { color: var(--th-dim); }
-  .th-dev-val   { color: var(--th-text); }
-  .th-dev-owrt  { color: var(--th-bar-end); }
-  .th-dev-sep   { color: var(--th-border); margin: 0 0.5em; }
-  @media (max-width: 720px) { .th-device { text-align: left; } }
-  .th-version {
-    width: 100%; margin-top: 6px; font-size: 0.64rem; font-family: monospace;
-    color: var(--th-dim); opacity: 0.75;
-  }
-  .th-version-stale { color: var(--th-warn); opacity: 1; }
-  .th-rpm {
-    font-size: 0.65rem;
-    color: var(--th-text);
-    line-height: 1.85;
-    white-space: nowrap;
-    font-family: monospace;
-  }
-  .th-rpm-icon { color: var(--th-good); }
-  .th-fan-box { margin-bottom: 0.75rem; }
-  .th-fan-body {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 12px;
-    border: 1px solid var(--th-border);
-    border-radius: 10px;
-    background: rgba(128,128,128,0.04);
-    padding: 0.7rem 0.9rem;
-    margin-top: 0.4rem;
-  }
-  .th-fan-mode {
-    font-size: 0.68rem;
-    font-family: monospace;
-    padding: 2px 8px;
-    border-radius: 6px;
-    border: 1px solid var(--th-border);
-  }
-  .th-fan-mode.th-fan-manual { color: var(--th-warn); border-color: var(--th-warn); }
-  .th-fan-mode.th-fan-auto   { color: var(--th-good); border-color: var(--th-good); }
-  .th-fan-slider { width: 12rem; vertical-align: middle; }
-  .th-fan-pct {
-    font-family: monospace;
-    font-size: 0.85rem;
-    min-width: 3.2rem;
-    display: inline-block;
-    text-align: right;
-    color: var(--th-text);
-  }
-  .th-fan-note { font-size: 0.66rem; font-family: monospace; color: var(--th-dim); flex-basis: 100%; }
-  .th-reset-minmax:hover { opacity: 1 !important; color: var(--th-warn); border-color: var(--th-warn); }
+  .th-card:hover .th-reset-minmax, .th-root button.th-reset-minmax:focus-visible { opacity: 1; }
+  .th-root button.th-reset-minmax:hover { color: var(--th-warn); }
 
-  /* Events. Monospace and one line per event, because the interesting reading
-     is scanning a column of timestamps for a cluster, not any single line. */
-  .th-evt-head {
-    display: flex; align-items: center; gap: 0.75rem;
-    flex-wrap: wrap; margin-bottom: 0.5rem;
+  /* ── The charts ────────────────────────────────────────────────────── */
+  /* Heading and range buttons share the first row, and the heading still has
+     the whole of it, for themes that underline theirs. */
+  .th-root .th-body > .th-box {
+    position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto;
   }
-  .th-evt-note { font-size: 0.68rem; color: var(--th-dim); flex: 1 1 16rem; }
-  .th-evt-body { max-height: 16rem; overflow-y: auto; }
+  .th-box > * { grid-column: 1 / -1; min-width: 0; }
+  .th-box > h3 { grid-row: 1; align-self: center; }
+  .th-h-note { margin-left: .8em; font-size: .8em; font-weight: 400; color: var(--th-dim); }
+  .th-tools {
+    grid-row: 1; justify-self: end; align-self: center; z-index: 1;
+    display: flex; flex-wrap: wrap; align-items: center; gap: .6em; margin-bottom: .8em;
+  }
+  .th-narrow .th-tools { grid-row: 2; justify-self: start; }
+  .th-narrow .th-uptime-now { grid-row: 1; justify-self: end; }
+  .th-narrow .th-h-note { display: block; margin: .3em 0 0; }
+  /* Its tooltip may reach over the card below. */
+  .th-box:hover { z-index: 3; }
+  .th-ranges {
+    display: inline-flex; gap: 2px; padding: 2px;
+    border: 1px solid var(--th-line); border-radius: var(--th-round); background: var(--th-inset);
+  }
+  .th-root button.th-range-btn {
+    padding: .2em .85em; border-radius: calc(var(--th-round) - 3px);
+    color: var(--th-dim); font-weight: 600; transition: background .15s, color .15s;
+  }
+  .th-root button.th-range-btn:hover { color: var(--th-text); }
+  .th-root button.th-range-btn.th-active {
+    background: var(--th-card); color: var(--th-text);
+    box-shadow: 0 0 0 1px var(--th-line), 0 1px 2px rgba(0,0,0,.12);
+  }
+  .th-root button.th-reset-zoom { color: var(--th-link); font-weight: 600; }
+  .th-root button.th-reset-zoom:hover { text-decoration: underline; }
+  .th-uptime-now { align-self: start; color: var(--th-ink); font-size: 1.15em; font-weight: 700; }
+  .th-plot { position: relative; height: 9.5em; cursor: crosshair; }
+  .th-plot-main { height: 18.5em; }
+  .th-plot-main.th-with-fan { height: 24em; }
+  /* Sideways a finger reads the chart, up and down it scrolls the page. */
+  .th-plot canvas {
+    position: absolute; left: 0; top: 0; width: 100%; height: 100%;
+    display: block; touch-action: pan-y pinch-zoom;
+  }
+  .th-legend { display: flex; flex-wrap: wrap; align-items: center; gap: .1em; margin: .5em 0 0 -.6em; }
+  .th-root button.th-legend-item {
+    display: inline-flex; align-items: center; gap: .5em; padding: .2em .65em;
+    border-radius: 99px; color: var(--th-text); transition: background .15s, opacity .15s;
+  }
+  .th-root button.th-legend-item:hover { background: var(--th-wash); }
+  .th-root button.th-legend-item.th-hidden { opacity: .45; }
+  .th-legend-dot {
+    flex: none; width: .7em; height: .7em; border-radius: 50%; background: var(--th-mark);
+  }
+  .th-hidden .th-legend-dot { background: none; box-shadow: inset 0 0 0 2px var(--th-mark); }
+  .th-hint { margin-left: auto; padding-left: .6em; color: var(--th-dim); }
+  .th-hint-touch { display: none; }
+  .th-long-note { margin-top: .6em; color: var(--th-dim); }
+  .th-long-note:empty { display: none; }
+  .th-long-note strong { color: var(--th-text); font-weight: 600; }
+  .th-tooltip {
+    position: absolute; left: 0; top: 0; z-index: 5; display: none; pointer-events: none;
+    padding: .55em .8em; border: 1px solid var(--th-line); border-radius: var(--th-round);
+    background: var(--th-pop); color: var(--th-text); box-shadow: 0 8px 26px rgba(0,0,0,.3);
+    line-height: 1.6; white-space: nowrap;
+  }
+  .th-tip-head { color: var(--th-dim); }
+  .th-tip-rows {
+    display: grid; grid-template-columns: auto auto 1fr; column-gap: .55em; align-items: center;
+  }
+  .th-tip-key { width: .85em; height: 3px; border-radius: 2px; }
+  .th-tip-val { padding-left: .8em; font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
+  /* No pointer to hover with: the button is always there, or it is one that
+     cannot be seen but still reacts to a tap. */
+  @media (hover: none) {
+    .th-root button.th-reset-minmax { opacity: .7; }
+    .th-hint-mouse { display: none; }
+    .th-hint-touch { display: inline; }
+  }
+
+  /* ── Fan control, events and settings ──────────────────────────────── */
+  .th-panel > summary {
+    display: flex; align-items: center; justify-content: space-between; gap: 1em;
+    cursor: pointer; list-style: none; -webkit-user-select: none; user-select: none;
+  }
+  .th-panel > summary::-webkit-details-marker { display: none; }
+  .th-panel > summary > h3 { margin: 0; padding: 0; border: 0; }
+  .th-panel > summary::after {
+    content: ""; flex: none; width: 7px; height: 7px; margin: -3px 4px 0 0;
+    border: solid var(--th-dim); border-width: 0 2px 2px 0; border-radius: 1px;
+    transform: rotate(45deg); transition: transform .2s;
+  }
+  .th-panel[open] > summary::after { transform: rotate(-135deg); margin-top: 4px; }
+  .th-panel[open] > summary { margin-bottom: .9em; }
+  .th-panel h4 { margin: 1.6em 0 .3em; }
+  .th-panel input[type="number"] { width: 7em; }
+  /* Several things side by side in one row of a form. */
+  .th-row { display: flex; flex-wrap: wrap; align-items: center; gap: .6em; }
+  .th-row > * { margin: 0; }
+  .th-msg { color: var(--th-dim); }
+  .th-msg:empty { display: none; }
+  .th-lines { white-space: pre-line; }
+  .th-version-stale { color: var(--th-warn); }
+  .th-fan-slider { flex: 0 1 16em; min-width: 8em; accent-color: var(--th-accent); }
+  .th-fan-pct { min-width: 3em; text-align: right; font-variant-numeric: tabular-nums; }
+  .th-fan-mode { font-weight: 600; }
+  .th-fan-manual { color: var(--th-warn); }
+  .th-evt-head { display: flex; flex-wrap: wrap; align-items: center; gap: .6em 1.5em; margin-bottom: .6em; }
+  .th-evt-note { flex: 1 1 20em; color: var(--th-dim); }
+  .th-evt-body { max-height: 22em; overflow-y: auto; }
   .th-evt-row {
-    display: flex; gap: 0.6rem; align-items: baseline;
-    font-family: monospace; font-size: 0.68rem;
-    padding: 0.15rem 0; border-bottom: 1px solid rgba(128,128,128,0.12);
+    display: flex; gap: 1em; align-items: baseline; padding: .4em 0;
+    border-bottom: 1px solid var(--th-line);
   }
   .th-evt-row:last-child { border-bottom: 0; }
-  .th-evt-ts  { color: var(--th-dim); white-space: nowrap; }
-  .th-evt-msg { word-break: break-word; }
+  .th-evt-ts { flex: none; min-width: 9em; color: var(--th-dim); font-variant-numeric: tabular-nums; }
+  .th-evt-msg { min-width: 0; overflow-wrap: anywhere; }
   .th-evt-warn .th-evt-msg { color: var(--th-warn); }
-  .th-evt-err  .th-evt-msg { color: var(--th-hot); font-weight: bold; }
-  .th-evt-empty { font-size: 0.7rem; color: var(--th-dim); padding: 0.3rem 0; }
+  .th-evt-err  .th-evt-msg { color: var(--th-hot); font-weight: 600; }
+  .th-evt-empty { color: var(--th-dim); }
+  .th-evt-more { margin-top: .6em; }
 
-  /* Sample age. Unremarkable until it is not — the banner is what shouts,
-     this is what you notice in passing. */
-  .th-age-stale { color: var(--th-warn); font-weight: bold; }
+  /* ── Model and firmware ────────────────────────────────────────────── */
+  .th-device { color: var(--th-dim); font-size: .92em; line-height: 1.7; text-align: center; overflow-wrap: anywhere; }
+  .th-dev-model { color: var(--th-text); font-weight: 600; }
+  .th-dev-part + .th-dev-part::before { content: "·"; margin: 0 .55em; }
 
-  /* Start a fresh series. The destructive button is the only red control on
-     the page, which is the point: nothing else here can lose data. */
-  .th-reset-box {
-    display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;
-    margin-top: 0.9rem; padding-top: 0.7rem;
-    border-top: 1px solid rgba(128,128,128,0.18);
+  @media (prefers-reduced-motion: reduce) {
+    .th-root * { transition: none !important; }
   }
-  .th-reset-label {
-    font-size: 0.68rem; letter-spacing: 0.08em; text-transform: uppercase;
-    color: var(--th-dim); flex-basis: 100%;
-  }
-  .th-danger {
-    background: transparent !important; color: var(--th-hot) !important;
-    border: 1px solid var(--th-hot) !important;
-  }
-  .th-danger:hover { background: var(--th-hot) !important; color: #fff !important; }
+`;
 
-  /* Current uptime, on the uptime chart's title line. Brighter than the label
-     around it: the label is a caption, this is a reading. */
-  .th-uptime-now { color: var(--th-good); font-weight: bold; }
-`));
+// ── What the active theme looks like ──────────────────────────────────────
+// The charts are drawn by hand, and a drawing has no class a theme could
+// style. So the theme is measured instead: a real LuCI card with a real
+// progress bar in it is put on the page for a moment, out of sight, and what
+// the browser says it would paint is what gets used. That works with any
+// theme, including the many that share no colour names with the others.
+//
+// The operating system is not asked. Whether it prefers dark says nothing
+// about the theme: on one that is only ever light, going by it printed white
+// names on white cards.
+//
+// The lines need eight colours that stay apart from each other, which is more
+// than a theme has to give. They are fixed, one set for light and one for dark
+// cards, in an order that leaves neighbours distinguishable for colour-blind
+// eyes too.
+const LINES = {
+  light: ['#257de0','#008a17','#ee7fac','#f2a600','#00b894','#f47230','#6a4ce2','#ec4647'],
+  dark:  ['#338ced','#0aac23','#e24d8b','#d28e05','#00a888','#e76624','#9887ef','#eb6263']
+};
+// What readTheme() found, as [ r, g, b ]. The charts look here on every draw.
+const LOOK = {};
+
+// Any colour a stylesheet can hold, as [ r, g, b, alpha ]; null for none. The
+// browser does the reading: next to rgb() there are lab(), oklch() and
+// color(), and themes do use them.
+let _dab = null;
+function parseColor(css) {
+  const m = /^rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)(?:[\s,/]+([\d.]+)(%?))?\s*\)$/.exec(css || '');
+  if (m) return [ +m[1], +m[2], +m[3], m[4] == null ? 1 : m[4] / (m[5] ? 100 : 1) ];
+  if (!css || css === 'none') return null;
+  try {
+    if (!_dab) {
+      const c = document.createElement('canvas');
+      c.width = c.height = 1;
+      _dab = c.getContext('2d');
+    }
+    // Something that is no colour at all leaves the previous one in place.
+    _dab.fillStyle = '#010203'; _dab.fillStyle = css;
+    if (_dab.fillStyle === '#010203') return null;
+    _dab.clearRect(0, 0, 1, 1); _dab.fillRect(0, 0, 1, 1);
+    const p = _dab.getImageData(0, 0, 1, 1).data;
+    return [ p[0], p[1], p[2], p[3] / 255 ];
+  } catch (e) { return null; }
+}
+
+// f parts of a and the rest b.
+function mix(a, b, f) { return [0,1,2].map(i => Math.round(a[i] * f + b[i] * (1 - f))); }
+function over(top, under) { return top ? mix(top, under, top[3] == null ? 1 : top[3]) : under; }
+function paint(c, alpha) {
+  return alpha == null ? 'rgb(' + c.slice(0, 3).join(',') + ')'
+                       : 'rgba(' + c.slice(0, 3).join(',') + ',' + alpha + ')';
+}
+function luminance(c) {
+  const f = c.slice(0, 3).map(v => (v /= 255) <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4));
+  return 0.2126 * f[0] + 0.7152 * f[1] + 0.0722 * f[2];
+}
+function contrast(a, b) {
+  const x = luminance(a), y = luminance(b);
+  return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+}
+// Moved towards the text colour until it can be read. A colour chosen for a
+// bar can be too pale for digits.
+function readable(c, card, text, ratio) {
+  for (let f = 1; f > 0; f -= 0.1) {
+    const m = mix(c, text, f);
+    if (contrast(m, card) >= ratio) return m;
+  }
+  return text;
+}
+function fromHex(h) { return [1,3,5].map(i => parseInt(h.slice(i, i + 2), 16)); }
+
+function readTheme(root, host) {
+  const fill = E('div', { style: 'width:100%;transition:none' });
+  const bar  = E('div', { class: 'cbi-progressbar' }, [ fill ]);
+  const push = E('button', { type: 'button', class: 'btn cbi-button', style: 'transition:none' }, 'x');
+  const card = E('div', { class: 'cbi-section',
+    style: 'position:absolute;left:0;top:0;width:200px;visibility:hidden;transition:none' }, [ bar, push ]);
+  host.appendChild(card);
+  const cs = window.getComputedStyle(card), fs = window.getComputedStyle(fill), ts = window.getComputedStyle(bar);
+  const px = v => parseFloat(v) || 0;
+
+  // The page behind the card: whatever its ancestors paint, bottom to top.
+  let page = [255, 255, 255];
+  const above = [];
+  for (let el = host; el && el.nodeType === 1; el = el.parentElement) above.unshift(el);
+  above.forEach(el => { page = over(parseColor(window.getComputedStyle(el).backgroundColor), page); });
+
+  const own  = parseColor(cs.backgroundColor);
+  const face = over(own, page);
+  const text = over(parseColor(cs.color) || [34, 34, 34], face);
+  const dark = luminance(face) < luminance(text);
+  const at   = f => mix(text, face, f);
+
+  // A theme may give its bar a flat colour or a gradient. Of a gradient, the
+  // end that stands out more.
+  const flat  = parseColor(fs.backgroundColor);
+  const image = (fs.backgroundImage && fs.backgroundImage !== 'none') ? fs.backgroundImage : '';
+  const lines = LINES[dark ? 'dark' : 'light'].map(fromHex);
+  const accent = (image.match(/[a-z]+\([^()]*\)|#[0-9a-f]{3,8}/gi) || []).map(parseColor).concat([ flat ])
+    .filter(c => c && c[3] > 0.5)
+    .sort((a, b) => contrast(b, face) - contrast(a, face))[0] || lines[0];
+
+  // Amber and red mean something here, so they come from the theme only where
+  // it has its own for that.
+  const named = (name, or) => {
+    fill.style.color = 'var(--' + name + '-color-high, transparent)';
+    const c = parseColor(fs.color);
+    return readable(c && c[3] ? over(c, face) : fromHex(or), face, text, 3);
+  };
+
+  const edge = px(cs.borderTopWidth) ? over(parseColor(cs.borderTopColor), face) : at(0.18);
+  const bare = !px(cs.borderTopWidth) && cs.boxShadow === 'none' && !(own && own[3] > 0.02);
+  const radius = bare ? 6 : Math.min(16, px(cs.borderTopLeftRadius));
+  const track = parseColor(ts.backgroundColor);
+
+  Object.assign(LOOK, {
+    dark: dark, card: face, text: text, accent: accent,
+    dim: readable(at(0.7), face, text, 4.5),
+    warn: named('warn', dark ? '#d29922' : '#9a6700'),
+    hot:  named('error', dark ? '#f0716b' : '#c62828'),
+    lines: lines, fans: [ at(0.62), at(0.4) ],
+    cache: mix(lines[6], face, 0.6),          // memory used as cache, beside memory used
+    font: cs.fontFamily || 'sans-serif', size: px(cs.fontSize) || 13
+  });
+
+  const set = {
+    text: paint(text), dim: paint(LOOK.dim), line: paint(edge), card: paint(face), pop: paint(at(0.03)),
+    inset: paint(at(0.06)), wash: paint(at(0.09)),
+    track: paint(track && track[3] > 0.5 && contrast(track, face) > 1.08 ? track : at(0.13)),
+    accent: paint(accent), ink: paint(readable(accent, face, text, 3)), link: paint(readable(accent, face, text, 4.5)),
+    button: window.getComputedStyle(push).color,
+    bar: image || paint(accent), warn: paint(LOOK.warn), hot: paint(LOOK.hot), cool: paint(lines[0]),
+    radius: radius + 'px', round: Math.round(radius * 0.8) + 'px',
+    gap: Math.max(12, Math.min(20, px(cs.marginBottom) || 16)) + 'px'
+  };
+  lines.forEach((c, i) => { set['s' + i] = paint(c); });
+  LOOK.fans.forEach((c, i) => { set['f' + i] = paint(c); });
+  set.sc = paint(LOOK.cache);
+  Object.keys(set).forEach(k => root.style.setProperty('--th-' + k, set[k]));
+  root.classList.toggle('th-bare', bare);
+  card.remove();
+}
 
 const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-const COLORS = ['#2979ff','#00c853','#ff6d00','#e040fb','#00bcd4','#ffea00','#76ff03','#ff4081'];
-// CPU, memory, memory-with-cache — for the CHART LINES only. The cards use the
-// theme's own card colours, like the sensors beside them; a line on a chart
-// needs to be told apart from two others, a card does not.
-//
-// Deliberately not COLORS[0..2]: sitting directly under the temperature chart,
-// reusing its first three colours would read as three more sensors rather than
-// a different measurement. The cached line is the dimmest of the three because
-// it is the least meaningful on its own.
-// Fan lines on the temperature chart.
-// Deliberately NOT drawn from COLORS above. They used to be, which meant that
-// on a five-sensor router the fan came out #e040fb — the exact magenta of
-// sensor 4 — so the legend showed two identical swatches for unrelated things.
-// A neutral blue-grey also says "this is not a temperature" before the legend
-// is read.
-const FAN_COLORS = ['#b0bec5', '#8d6e63'];
+const DAYS = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
 
 // ── What the sensor names actually mean ───────────────────────────────────
 // Sensor names come straight from the kernel — /sys/class/thermal/*/type, or
@@ -592,21 +428,23 @@ function sensorHint(name) {
     if (SENSOR_HINTS[i][0].test(k)) return _(SENSOR_HINTS[i][1]);
   return '';
 }
-const SYS_COLORS = ['#ff6d00', '#00bcd4', 'rgba(0,188,212,0.45)'];
+// CPU and memory: the field in the payload's sys_now, the column in its
+// sys_history, the names on the card and in the chart, and the line colour.
+// None of the colours the first five sensors have, or directly under the
+// temperature chart they would read as three more of them. `over` is the series
+// the space is shaded down to.
+const SYSTEM = [
+  { key: 'cpu',        col: 'c', card: _('CPU usage'),   name: _('CPU'),         ink: 5 },
+  { key: 'mem',        col: 'm', card: _('RAM used'),    name: _('RAM'),         ink: 6 },
+  { key: 'mem_cached', col: 'k', card: _('RAM + cache'), name: _('RAM + cache'), ink: 'c', over: 1 }
+];
+
 // Thresholds are configurable (uci: temp_history.main.warn_temp / crit_temp)
 // and arrive with the full payload. Mutable module state rather than consts,
 // because makeChart() closes over them and must see edits without a reload.
 // The values here are only the pre-first-payload defaults.
 const TH = { warn: 65, crit: 80 };
 
-// Sensor names come from /root/website/temp-sensors.conf, which is hand-edited
-// by root. Not attacker-controlled in any normal setup, but the tooltip builds
-// its markup as a string, so escape rather than trust the file.
-function escHtml(s) {
-  return String(s == null ? '' : s)
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-}
 // RPM: -1 from the collector means "no tachometer / unreadable" and arrives
 // as null. 0 is a REAL reading meaning the fan has stopped, so it must render
 // as "0 rpm" and never as "—".
@@ -617,7 +455,7 @@ function fmtRpm(v) {
   return n + ' rpm';
 }
 // The page title's thermometer. Inline rather than a file under
-// luci-static: it is eleven elements, it inherits the theme colour through
+// luci-static: it is eleven elements, it takes the theme's colour through
 // currentColor, and an installed .svg is one more path to keep in step with
 // the package (this app already had to delete a stale one on upgrade).
 // innerHTML rather than E(), because E() builds HTML elements and SVG needs
@@ -625,7 +463,7 @@ function fmtRpm(v) {
 function titleIcon() {
   const span = E('span', { class:'th-title-icon', 'aria-hidden':'true' });
   span.innerHTML =
-    '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" ' +
+    '<svg viewBox="6.6 1 15.6 22" height="1.15em" width="0.82em" fill="none" ' +
     'stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">' +
     '<path d="M14.5 14.4V4.6a2.5 2.5 0 0 0-5 0v9.8a4.6 4.6 0 1 0 5 0z"/>' +
     '<path d="M12 8.6v6.2"/>' +
@@ -636,25 +474,14 @@ function titleIcon() {
 }
 
 function pageTitle(text) {
-  return E('h2', { class:'th-title' }, [ titleIcon(), E('span', {}, text) ]);
+  return E('h2', { class:'th-title' }, [ titleIcon(), E('span', {}, [ text ]) ]);
 }
 
 // 0 is a real, meaningful percentage — an idle CPU — so only null and a
 // negative sentinel become the em dash.
-// One decimal with the unit, for the stat rows. Separate from fmtPct only in
-// that it never says "0.0%" for a missing value: 0 is real here.
-function pctDisp(v) {
-  if (v == null) return '—';
-  const n = parseFloat(v);
-  if (isNaN(n) || n < 0) return '—';
-  return n.toFixed(1) + '%';
-}
-
 function fmtPct(v) {
-  if (v == null) return '—';
   const n = parseFloat(v);
-  if (isNaN(n) || n < 0) return '—';
-  return n.toFixed(1) + '%';
+  return n >= 0 ? n.toFixed(1) + '%' : '—';
 }
 // NEVER hand E() a null child.
 //
@@ -665,20 +492,14 @@ function fmtPct(v) {
 // createTextNode('' + null) and the word "null" is painted onto the page.
 // Leaning on the master behaviour printed three literal "null"s on
 // passively cooled hardware, on a real router. Filter instead: correct on every LuCI version.
+//
+// AND NEVER HAND E() A BARE STRING THAT IS NOT A LITERAL.
+//
+// E('span', {}, text) assigns text to innerHTML, on every LuCI version, so
+// whatever is in it is parsed as markup. Sensor and fan names, event messages
+// and firmware strings all come from the router and some of them from other
+// devices on the network. E('span', {}, [ text ]) makes a text node instead.
 function kids(arr) { return arr.filter(c => c != null && c !== false); }
-
-// One labelled number input. Shared by the two blocks in the Settings panel so
-// they cannot drift apart visually; the id prefix keeps the labels' `for`
-// attributes unique across both.
-function mkField(id, label, value, min, max, hint) {
-  const input = E('input', {
-    type: 'number', id: 'th-set-'+id, min: String(min), max: String(max),
-    step: '1', value: String(value), title: hint
-  });
-  return { input, node: E('div', { class:'th-field' }, [
-    E('label', { for: 'th-set-'+id }, label), input
-  ]) };
-}
 
 // The collector runs every 15 minutes. Two intervals plus a margin means a
 // single missed run — a slow boot, a busy router — never raises the alarm,
@@ -700,806 +521,880 @@ function fmtUptimeLong(secs) {
 }
 
 function fmtAge(secs) {
-  if (secs < 5400)  return Math.round(secs / 60) + ' ' + _('minutes');
-  if (secs < 172800) return Math.round(secs / 3600) + ' ' + _('hours');
-  return Math.round(secs / 86400) + ' ' + _('days');
+  const of = (n, one, many) => n + ' ' + (n === 1 ? one : many);
+  if (secs < 5400)   return of(Math.round(secs / 60), _('minute'), _('minutes'));
+  if (secs < 172800) return of(Math.round(secs / 3600), _('hour'), _('hours'));
+  return of(Math.round(secs / 86400), _('day'), _('days'));
 }
 
-function tempClass(v) {
-  return v >= TH.crit ? 'th-val th-c-hot' : v >= TH.warn ? 'th-val th-c-warn' : 'th-val';
-}
 function fmtDT(ts) {
   if (!ts) return '—';
-  const d  = new Date(ts * 1000);
-  const hh = String(d.getHours()).padStart(2,'0');
-  const mm = String(d.getMinutes()).padStart(2,'0');
-  return d.getDate() + ' ' + MONTHS[d.getMonth()] + ' ' + hh + ':' + mm;
+  const d = new Date(ts * 1000);
+  return d.getDate() + ' ' + MONTHS[d.getMonth()] + ' ' + hhmm(d);
 }
-// null/undefined render as an em dash — the CGI now sends null (not 0) for a
+function fmtDay(ts) {
+  const d = new Date(ts * 1000);
+  return DAYS[d.getDay()] + ' ' + d.getDate() + ' ' + MONTHS[d.getMonth()] + ' ' + d.getFullYear();
+}
+// An event can be months old, so its year is named as soon as it is not this one.
+function fmtEventTime(ts) {
+  const d = new Date(ts * 1000);
+  return DAYS[d.getDay()] + ' ' + fmtDT(ts).replace(/ (?=\d\d:)/,
+    d.getFullYear() === new Date().getFullYear() ? ' ' : ' ' + d.getFullYear() + ' ');
+}
+// max_rows as the page names it: 2880 rows, 96 a day, are "30d".
+function fmtSpan(rows) {
+  const h = rows / 4;
+  return h < 48 ? Math.round(h) + 'h' : Math.round(h / 24) + 'd';
+}
+// null/undefined render as an em dash — the CGI sends null (not 0) for a
 // sensor with no min/max record yet, e.g. just after a reset.
-function toInt(v)  { return v != null ? String(Math.round(parseFloat(v))) : '—'; }
 function toDisp(v) { return v != null ? parseFloat(v).toFixed(1) : '—'; }
-function h2rgba(hex, a) {
-  const r=parseInt(hex.slice(1,3),16), g=parseInt(hex.slice(3,5),16), b=parseInt(hex.slice(5,7),16);
-  return `rgba(${r},${g},${b},${a})`;
+
+// ── Time axis ─────────────────────────────────────────────────────────────
+
+// First index whose time is not before t.
+function indexFrom(times, t) {
+  let lo = 0, hi = times.length;
+  while (lo < hi) {
+    const m = (lo + hi) >> 1;
+    if (times[m] < t) lo = m + 1; else hi = m;
+  }
+  return lo;
 }
 
-// ── Temperature chart ─────────────────────────────────────────────────────
-function makeChart(canvas, tip, resetBtn) {
+function hhmm(d) {
+  return String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0');
+}
+
+// Round moments for the labels under a chart, in the browser's own time zone.
+// `room` is how many of them fit side by side.
+//
+// Built from calendar fields rather than by adding up seconds, so midnight is
+// still midnight after a daylight-saving change, and a month is a month.
+function timeTicks(a, b, room) {
+  const span = b - a, out = [], from = new Date(a * 1000);
+  const y = from.getFullYear(), m = from.getMonth(), d = from.getDate();
+  // Adds one label; false once the end is reached.
+  const add = (date, top, sub) => {
+    const t = date.getTime() / 1000;
+    if (t > b) return false;
+    if (t >= a) out.push({ t: t, top: top, sub: sub });
+    return true;
+  };
+
+  const sec = [300,900,1800,3600,7200,10800,21600,43200].find(s => span / s <= room);
+  if (sec) {
+    // The date once, and again whenever it changes.
+    let shown = '';
+    for (let k = 0; ; k++) {
+      const x = new Date(y, m, d, 0, 0, k * sec);
+      const day = x.getDate() + ' ' + MONTHS[x.getMonth()];
+      if (!add(x, hhmm(x), day === shown ? '' : day)) return out;
+      if (out.length) shown = day;
+    }
+  }
+
+  const days = [1,2,3,5,7,14].find(n => span / (n * 86400) <= room);
+  if (days) {
+    // Counted from a fixed day (a Monday), so the labels keep their dates as
+    // the window slides along instead of all moving on every refresh.
+    const n = Math.floor(Date.UTC(y, m, d) / 864e5) + 3;
+    for (let k = (days - n % days) % days; ; k += days) {
+      const x = new Date(y, m, d + k);
+      if (!add(x, x.getDate() + ' ' + MONTHS[x.getMonth()],
+               days < 3 ? DAYS[x.getDay()] : '')) return out;
+    }
+  }
+
+  const months = [1,2,3,6].find(n => span / (n * 2629800) <= room) || 12;
+  for (let k = -(m % months); ; k += months) {
+    const x = new Date(y, m + k, 1);
+    if (!add(x, MONTHS[x.getMonth()],
+             (!out.length || x.getMonth() === 0) ? String(x.getFullYear()) : '')) return out;
+  }
+}
+
+// A step of 1, 2 or 5 times a power of ten that covers `range` in n lines.
+function niceStep(range, n) {
+  const p = Math.pow(10, Math.floor(Math.log10(range / n)));
+  const f = range / n / p;
+  return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p;
+}
+
+// ── The stretch of time on screen ─────────────────────────────────────────
+// One object shared by all the charts, which is what keeps them lined up:
+// "was it hot because it was busy" is only answered by looking straight down
+// from one chart to the next, and only if both show the same moments.
+//
+//   last(secs)   the most recent part, sliding along as readings arrive;
+//                0 for everything there is
+//   pick(a, b)   a dragged range, which stays where it was put
+//   point(t)     the moment under the pointer, marked on every chart;
+//                null for none
+function makeTimeWindow() {
+  const charts = [];
+  let t0 = 0, t1 = 1, span = 0, picked = null, hook = null;
+
+  const refresh = () => {
+    charts.forEach(c => c.redraw());
+    if (hook) hook();
+  };
+  return {
+    join(c)  { if (charts.indexOf(c) < 0) charts.push(c); },
+    leave(c) { const i = charts.indexOf(c); if (i >= 0) charts.splice(i, 1); },
+    onChange(fn) { hook = fn; },
+    refresh,
+    // The whole of what has been recorded.
+    extent(a, b) {
+      if (a === t0 && b === t1) return;
+      t0 = a; t1 = Math.max(b, a + 1);
+      // A dragged range whose readings have since been trimmed away.
+      if (picked && picked[1] <= t0) picked = null;
+      refresh();
+    },
+    range() {
+      if (picked) return picked;
+      return [ span ? Math.max(t0, t1 - span) : t0, t1 ];
+    },
+    last(secs) { span = secs; picked = null; refresh(); },
+    pick(a, b) { picked = [ a, b ]; refresh(); },
+    point(t)   { charts.forEach(c => c.pointed(t)); },
+    picked()   { return !!picked; },
+    // What last() was given, or null while a dragged range is showing.
+    span()     { return picked ? null : span; }
+  };
+}
+
+// ── Charts ────────────────────────────────────────────────────────────────
+// One implementation for all three. They differ in the vertical scale, in how
+// a value reads in the tooltip and in what is drawn behind the lines. The time
+// axis, the pointer and the gaps have to behave exactly alike, and as three
+// copies they did not.
+//
+// box is the element the chart fills. update(times, series, view):
+//   times    one epoch per reading, ascending
+//   series   { label, ink, data, fan, hidden, lo, hi, over }
+//            ink is an index into the line colours. null in data is "no
+//            reading" and breaks the line; 0 is a value. lo and hi shade the
+//            space between them behind the line, over the space down to the
+//            series with that index. fan puts it into the strip below.
+//   view     { win,     the time window to follow
+//              breaks,  { index: [from, to] } where nothing connects a reading
+//                       to the one before it; true instead of the pair when
+//                       there is nothing to say about the hole
+//              marks,   epochs to mark with a dashed line
+//              title }  (first, last) index -> heading of the tooltip
+//            Left out, the previous view stays.
+//
+// opts
+//   name             what it shows, for those who cannot see it
+//   scale(lo, hi)    -> { min, max, ticks:[ { v, text } ] }; null, null when
+//                    nothing is in view
+//   text(series, value, lo, hi) -> as the tooltip shows it
+//   lines()          -> [ { v, ink, text } ] thresholds
+//   ink(series)      -> its colour as [ r, g, b ], when it is not a line colour
+//   whole            draw every reading, however close together
+//
+// The same margins on every chart, or one moment would sit at a different
+// place on each of them.
+const EDGE = { top: 10, right: 6, left: 40 };
+// The strip under the temperatures that belongs to the fan: its height, and
+// the space above it. In the plot itself its line ran through all the others,
+// against a second scale that had nothing to do with the first.
+const STRIP = 44, STRIP_GAP = 26;
+// Readings nearer to each other than this many pixels are a scribble, not a
+// line. They are joined the way the router joins the older ones, the highest
+// standing for all of them, and zooming in brings the single ones back.
+const CLOSE = 4;
+const JOINED = [ 0.5, 1, 2, 3, 4, 6, 8, 12, 24, 48, 168 ].map(h => h * 3600);
+
+function makeTimeChart(box, opts) {
+  const canvas = E('canvas', { role: 'img', 'aria-label': opts.name }), tip = E('div', { class: 'th-tooltip' });
   const ctx = canvas.getContext('2d');
-  const PAD = { top:14, right:14, bottom:46, left:42 };
-  const PAD_R_AXIS = 40;   // extra right padding when the rpm axis is drawn
-  const GRID = 4;
-  let _labels=[], _series=[];
-  let _toX, _toY, _yMin, _yMax;
-  let _zoomStart=null, _zoomEnd=null;
-  let _rMax=0, _toYR=null;
-  let _dragAnchorPx=null, _dragCurPx=null;
-  // rAF coalescing: mousemove fires far faster than the display refreshes,
+  let _times = [], _series = [];
+  let _view = { win: null, breaks: {}, marks: [], title: null };
+  let _g = null;                       // geometry of the last draw
+  let _now = null;                     // what it drew, see gather()
+  let _drag = null;                    // { from, to } in px while selecting
+  let _point = null;                   // the moment the crosshair is on
+  let _only = null;                    // label of the one line that stands out
+  // rAF coalescing: pointermove fires far faster than the display refreshes,
   // and a full redraw is ~450 points × N series. Without this the chart was
   // repainting dozens of times per frame while the pointer moved across it.
-  let _rafId=null, _pendingHover=null;
+  let _rafId = null;
+  box.appendChild(canvas);
+  box.appendChild(tip);
 
   function resize() {
-    const r = canvas.parentElement.getBoundingClientRect();
-    canvas.width  = Math.max(1, r.width  * devicePixelRatio);
-    canvas.height = Math.max(1, r.height * devicePixelRatio);
-    ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);
+    const r = box.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+    canvas.width  = Math.max(1, Math.round(r.width  * dpr));
+    canvas.height = Math.max(1, Math.round(r.height * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 
-  function scheduleDraw(hoverIdx) {
-    _pendingHover = (hoverIdx === undefined) ? null : hoverIdx;
+  function redraw() {
     if (_rafId !== null) return;
-    _rafId = requestAnimationFrame(()=>{
-      _rafId = null;
-      draw();
-      if (_pendingHover !== null) drawCrosshair(_pendingHover);
-    });
+    _rafId = requestAnimationFrame(() => { _rafId = null; draw(); });
   }
 
-  function viewSlice() {
-    if (_zoomStart !== null && _zoomEnd !== null) {
-      return { start: _zoomStart, end: _zoomEnd };
+  function inkOf(s) {
+    return (opts.ink && opts.ink(s)) ||
+      (s.fan ? LOOK.fans[s.ink % LOOK.fans.length] : LOOK.lines[s.ink % LOOK.lines.length]);
+  }
+  function strength(s) { return _only !== null && s.label !== _only ? 0.18 : 1; }
+
+  // The points to draw: { t, at, breaks, first, last, v }. at holds the first
+  // and last reading each of them stands for, v the values of every series,
+  // first and last the points that are inside the window. There is one more
+  // beyond either end, so the lines run to the edge of the plot rather than
+  // stopping short of it.
+  function gather(a, b, pw) {
+    const near = CLOSE * (b - a) / pw;
+    const cell = opts.whole || near <= COLLECT_INTERVAL ? 0 : JOINED.find(s => s >= near) || JOINED[JOINED.length-1];
+    const i0 = Math.max(0, indexFrom(_times, a) - 1), i1 = Math.min(_times.length - 1, indexFrom(_times, b + 1));
+    const p = { t: [], at: [], breaks: {}, first: 0, last: 0, v: [] };
+    for (let i = i0; i <= i1; i++) {
+      const k = p.at.length - 1, hole = _view.breaks[i];
+      if (k >= 0 && cell && !hole && Math.floor(_times[i] / cell) === Math.floor(p.t[k] / cell)) {
+        p.at[k][1] = i; p.t[k] = _times[i];
+        continue;
+      }
+      if (hole) p.breaks[k + 1] = hole;
+      p.at.push([ i, i ]); p.t.push(_times[i]);
     }
-    return { start: 0, end: _labels.length - 1 };
-  }
-
-  function hasRightAxis() {
-    return _series.some(s => s.axis === 'right' && !s.hidden);
-  }
-
-  function computeScale() {
-    const W=canvas.width/devicePixelRatio, H=canvas.height/devicePixelRatio;
-    const rightPad = PAD.right + (hasRightAxis() ? PAD_R_AXIS : 0);
-    const pw=W-PAD.left-rightPad, ph=H-PAD.top-PAD.bottom;
-    const {start,end}=viewSlice();
-    let yMin=Infinity, yMax=-Infinity, hasData=false;
-    _series.forEach(s=>{
-      // Right-axis series (fan rpm) have their own scale below. Letting a
-      // 3500 rpm sample into this scan puts the temperature lines flat on the
-      // floor of a 0-4000 "degree" axis.
-      if(s.hidden||s.axis==='right') return;
-      for(let i=start;i<=end;i++){
-        const v=s.data[i];
-        if(v!=null&&v>0){
-          if(v<yMin) yMin=v;
-          if(v>yMax) yMax=v;
-          hasData=true;
-        }
+    // In the middle of what they stand for. At the end of it, the first reading
+    // of a new stretch was right beside the one before, and every line ended
+    // in a vertical stroke.
+    p.at.forEach((r, k) => { p.t[k] = (_times[r[0]] + _times[r[1]]) / 2; });
+    p.first = indexFrom(p.t, a);
+    p.last  = indexFrom(p.t, b + 1) - 1;
+    // Of daily averages the average; a peak must not get lost anywhere else.
+    const join = (list, how) => !list ? null : p.at.map(r => {
+      let v = null, sum = 0, n = 0;
+      for (let i = r[0]; i <= r[1]; i++) {
+        const x = list[i];
+        if (x == null) continue;
+        v = v === null ? x : how === 'lo' ? Math.min(v, x) : Math.max(v, x);
+        sum += x; n++;
       }
+      return n && how === 'avg' ? sum / n : v;
     });
-    if(!hasData){ yMin=20; yMax=80; }
-
-    // A second scale for anything on the right-hand axis — fan RPM. It cannot
-    // share the temperature axis: 3500 rpm on a 30-50 degree scale is not a
-    // line, it is a claim that the chart is broken. Autoscaled over the
-    // VISIBLE slice like the left axis, so zooming into a quiet stretch
-    // fills it.
-    let rMax=0, hasR=false;
-    _series.forEach(s=>{
-      if(s.hidden||s.axis!=='right') return;
-      for(let i=start;i<=end;i++){
-        const v=s.data[i];
-        if(v!=null&&v>rMax){ rMax=v; }
-        if(v!=null) hasR=true;
-      }
-    });
-    _rMax = hasR ? (rMax>0 ? Math.ceil(rMax/500)*500 : 1000) : 0;
-    if(TH.warn >= yMin && TH.warn <= yMax + 5) yMax=Math.max(yMax, TH.warn+2);
-    if(TH.crit >= yMin && TH.crit <= yMax + 5) yMax=Math.max(yMax, TH.crit+2);
-    yMin=Math.max(0,yMin-3);
-    if(yMax<=yMin) yMax=yMin+10;
-    const rng=yMax-yMin, mag=Math.pow(10,Math.floor(Math.log10(rng)));
-    const step=rng/mag>5?mag*2:mag;
-    yMax=Math.ceil(yMax/step)*step; yMin=Math.floor(yMin/step)*step;
-    _yMin=yMin; _yMax=yMax;
-    const vLen=end-start;
-    _toX=i=>PAD.left+((i-start)/Math.max(vLen,1))*pw;
-    _toY=v=>PAD.top+(1-(v-_yMin)/(_yMax-_yMin))*ph;
-    _toYR=v=>PAD.top+(1-(v/(_rMax||1)))*ph;
-    return {W,H,pw,ph};
+    p.v = _series.map(s => ({ data: join(s.data, s.lo ? 'avg' : 'hi'), lo: join(s.lo, 'lo'), hi: join(s.hi, 'hi') }));
+    return p;
   }
 
-  function drawThresholdLine(y, color, label) {
-    if(_yMin==null||_yMax==null) return;
-    if(y<_yMin||y>_yMax) return;
-    const W=canvas.width/devicePixelRatio;
-    const rightPad = PAD.right + (hasRightAxis() ? PAD_R_AXIS : 0);
-    const py=_toY(y);
-    ctx.save();
-    ctx.setLineDash([5,5]);
-    ctx.strokeStyle=color;
-    ctx.lineWidth=1;
-    ctx.globalAlpha=0.5;
+  // Calls fn(from, to) for every unbroken run of points.
+  function runs(data, fn) {
+    let s = -1;
+    for (let i = 0; i < data.length; i++) {
+      const has = data[i] != null;
+      if (s >= 0 && (!has || _now.breaks[i])) { fn(s, i - 1); s = -1; }
+      if (has && s < 0) s = i;
+    }
+    if (s >= 0) fn(s, data.length - 1);
+  }
+
+  // The space between two edges, for every run. low gives the y of the lower
+  // one, or is a y itself.
+  function shade(data, high, low, fill) {
+    const lowAt = typeof low === 'function' ? low : () => low;
     ctx.beginPath();
-    ctx.moveTo(PAD.left, py);
-    ctx.lineTo(W-rightPad, py);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.globalAlpha=0.7;
-    ctx.font='9px monospace';
-    ctx.fillStyle=color;
-    ctx.textAlign='left';
-    ctx.fillText(label, PAD.left+3, py-3);
-    ctx.restore();
+    runs(data, (i0, i1) => {
+      for (let i = i0; i <= i1; i++) ctx[i === i0 ? 'moveTo' : 'lineTo'](_g.toX(_now.t[i]), high(i));
+      for (let i = i1; i >= i0; i--) ctx.lineTo(_g.toX(_now.t[i]), lowAt(i));
+      ctx.closePath();
+    });
+    ctx.fillStyle = fill; ctx.fill();
+  }
+
+  function stroke(data, toY, ink, width) {
+    ctx.beginPath();
+    runs(data, (i0, i1) => {
+      ctx.moveTo(_g.toX(_now.t[i0]), toY(data[i0]));
+      for (let i = i0 + 1; i <= i1; i++) ctx.lineTo(_g.toX(_now.t[i]), toY(data[i]));
+      // A single point between two holes is no line at all.
+      if (i0 === i1) ctx.lineTo(_g.toX(_now.t[i0]) + 1.5, toY(data[i0]));
+    });
+    ctx.strokeStyle = paint(ink); ctx.lineWidth = width; ctx.stroke();
+  }
+
+  // Set off from whatever it sits on by a ring in the colour of the card.
+  function dot(x, y, ink, r) {
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.strokeStyle = paint(LOOK.card); ctx.lineWidth = 3; ctx.stroke();
+    ctx.fillStyle = paint(ink); ctx.fill();
+  }
+
+  function rule(x0, y0, x1, y1) {
+    ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
   }
 
   function draw() {
-    const {W,H,pw,ph}=computeScale();
-    ctx.clearRect(0,0,W,H);
-    if(!_labels.length||!_series.length) return;
-    const gridC='rgba(128,128,128,0.12)', tickC='rgba(128,128,128,0.6)';
+    const dpr = window.devicePixelRatio || 1, W = canvas.width / dpr, H = canvas.height / dpr;
+    ctx.clearRect(0, 0, W, H);
+    _g = _now = null;
+    if (!_times.length || !_series.length || !_view.win || !LOOK.text) return;
 
-    for(let i=0;i<=GRID;i++){
-      const y=PAD.top+(ph/GRID)*i, val=_yMax-((_yMax-_yMin)/GRID)*i;
-      ctx.strokeStyle=gridC; ctx.lineWidth=1;
-      ctx.beginPath(); ctx.moveTo(PAD.left,y); ctx.lineTo(PAD.left+pw,y); ctx.stroke();
-      ctx.fillStyle=tickC; ctx.font='10px monospace'; ctx.textAlign='right';
-      ctx.fillText(Math.round(val)+'°', PAD.left-5, y+3.5);
-    }
+    const [a, b] = _view.win.range();
+    const x0 = EDGE.left, pw = Math.max(1, W - EDGE.left - EDGE.right), x1 = x0 + pw;
+    _now = gather(a, b, pw);
+    const shown = _series.map((s, k) => ({ s: s, v: _now.v[k], ink: inkOf(s) })).filter(l => !l.s.hidden);
+    const fans = shown.filter(l => l.s.fan), main = shown.filter(l => !l.s.fan);
+    // The page's own lettering, a little smaller, and room for as many lines
+    // of it as the dates need.
+    const px = Math.max(10, Math.min(13, Math.round(LOOK.size * 0.85)));
+    const dates = timeTicks(a, b, Math.max(2, Math.min(13, Math.round(pw / (px * 6)))));
+    const y0 = EDGE.top, foot = H - 9 - Math.round(px * (dates.some(k => k.sub) ? 2.4 : 1.1));
+    const ph = foot - y0 - (fans.length ? STRIP + STRIP_GAP : 0), y1 = y0 + ph;
 
-    const {start,end}=viewSlice();
-    const vLen=end-start+1;
-    const sx=Math.max(1,Math.ceil(vLen/6));
-    ctx.textAlign='center';
-    for(let i=start;i<=end;i+=sx){
-      const ts=_labels[i]; if(!ts) continue;
-      const d=new Date(ts*1000);
-      const hh=String(d.getHours()).padStart(2,'0'), mm=String(d.getMinutes()).padStart(2,'0');
-      ctx.fillStyle=tickC;
-      ctx.fillText(hh+':'+mm, _toX(i), H-24);
-      ctx.fillStyle='rgba(128,128,128,0.38)';
-      ctx.fillText(d.getDate()+' '+MONTHS[d.getMonth()], _toX(i), H-10);
-    }
+    // Scaled to what is in view, so zooming into a quiet stretch fills the
+    // plot with it.
+    let lo = Infinity, hi = -Infinity, rpm = 0;
+    shown.forEach(l => {
+      const v = l.v;
+      for (let i = _now.first; i <= _now.last; i++) {
+        if (v.data[i] == null) continue;
+        const low = v.lo && v.lo[i] != null ? v.lo[i] : v.data[i], high = v.hi && v.hi[i] != null ? v.hi[i] : v.data[i];
+        if (l.s.fan) rpm = Math.max(rpm, high);
+        else { lo = Math.min(lo, low); hi = Math.max(hi, high); }
+      }
+    });
+    const y = (hi >= lo) ? opts.scale(lo, hi) : opts.scale(null, null);
+    const rTop = Math.max(1, Math.ceil(rpm / 500)) * 500;
+    const toX = t => x0 + (t - a) / (b - a) * pw;
+    const toY = v => y0 + (1 - (v - y.min) / (y.max - y.min)) * ph;
+    const toR = v => foot - v / rTop * STRIP;
+    _g = { toX, y0, foot, shown, yOf: l => l.s.fan ? toR : toY };
 
-    drawThresholdLine(TH.warn, '#c87f0a', 'WARN '+TH.warn+'°');
-    drawThresholdLine(TH.crit, '#b5261e', 'CRIT '+TH.crit+'°');
+    const grid = paint(LOOK.text, 0.1), dim = paint(LOOK.dim);
+    ctx.font = px + 'px ' + LOOK.font;
+    ctx.lineWidth = 1; ctx.lineJoin = 'round'; ctx.lineCap = 'round'; ctx.textBaseline = 'alphabetic';
 
-    // Right-axis series first, under the temperatures: the fan is context for
-    // the temperature, not the subject. No area fill — two filled scales
-    // stacked on one plot is unreadable.
-    if(hasRightAxis()&&_toYR){
-      _series.forEach(s=>{
-        if(s.hidden||s.axis!=='right') return;
-        ctx.beginPath(); let go=false;
-        for(let i=start;i<=end;i++){
-          const v=s.data[i];
-          if(v==null){go=false;continue;}
-          go?ctx.lineTo(_toX(i),_toYR(v)):(ctx.moveTo(_toX(i),_toYR(v)),go=true);
-        }
-        // Solid, but thinner than a sensor line. It was dashed, on the theory
-        // that a different axis wants a different stroke; on a plot this dense
-        // the dashes just read as a rendering fault. Weight and colour carry
-        // the distinction instead, and the right-hand rpm scale states it.
-        ctx.strokeStyle=s.color; ctx.lineWidth=1.4;
-        ctx.stroke();
+    ctx.textAlign = 'right'; ctx.strokeStyle = grid; ctx.fillStyle = dim;
+    y.ticks.forEach(k => {
+      const py = Math.round(toY(k.v)) + 0.5;
+      rule(x0, py, x1, py);
+      ctx.fillText(k.text, x0 - 7, py + px * 0.35);
+    });
+    if (fans.length) {
+      [0, rTop].forEach(v => {
+        const py = Math.round(toR(v)) + 0.5;
+        rule(x0, py, x1, py);
+        ctx.fillText(String(v), x0 - 7, py + px * 0.35);
       });
-
-      // Right-hand scale, labelled so nobody reads 3500 as degrees.
-      ctx.fillStyle=tickC; ctx.font='9px monospace'; ctx.textAlign='left';
-      for(let i=0;i<=2;i++){
-        const frac=i/2, y=PAD.top+ph*(1-frac);
-        ctx.fillText(String(Math.round(_rMax*frac)), PAD.left+pw+6, y+3);
-      }
-      ctx.fillStyle='rgba(128,128,128,0.5)';
-      ctx.fillText('rpm', PAD.left+pw+6, PAD.top-3);
-      ctx.textAlign='center';
+      ctx.textAlign = 'left';
+      ctx.fillText(_('Fan, rpm'), x0, foot - STRIP - 6);
     }
 
-    _series.forEach(s=>{
-      if(s.hidden||s.axis==='right') return;
-      // Single pass to find first/last valid index — replaces two separate scans
-      let fi=-1, li=-1;
-      for(let i=start;i<=end;i++){
-        if(s.data[i]!=null&&s.data[i]>0){ if(fi<0) fi=i; li=i; }
-      }
-      if(fi<0) return;
-
-      ctx.beginPath(); let go=false;
-      for(let i=start;i<=end;i++){
-        const v=s.data[i];
-        if(!v||v<=0){go=false;continue;}
-        go?ctx.lineTo(_toX(i),_toY(v)):(ctx.moveTo(_toX(i),_toY(v)),go=true);
-      }
-      ctx.lineTo(_toX(li),_toY(_yMin)); ctx.lineTo(_toX(fi),_toY(_yMin)); ctx.closePath();
-      const g=ctx.createLinearGradient(0,PAD.top,0,PAD.top+ph);
-      g.addColorStop(0,s.rgba18); g.addColorStop(1,s.rgba01);
-      ctx.fillStyle=g; ctx.fill();
-
-      ctx.beginPath(); go=false;
-      for(let i=start;i<=end;i++){
-        const v=s.data[i];
-        if(!v||v<=0){go=false;continue;}
-        go?ctx.lineTo(_toX(i),_toY(v)):(ctx.moveTo(_toX(i),_toY(v)),go=true);
-      }
-      ctx.strokeStyle=s.color; ctx.lineWidth=2; ctx.stroke();
+    ctx.textAlign = 'center';
+    dates.forEach(k => {
+      const x = toX(k.t), half = ctx.measureText(k.top).width / 2;
+      const tx = Math.max(half, Math.min(x, W - half));       // never half off the canvas
+      ctx.strokeStyle = grid; rule(Math.round(x) + 0.5, foot, Math.round(x) + 0.5, foot + 4);
+      ctx.fillStyle = dim;
+      ctx.fillText(k.top, tx, foot + px + 7);
+      if (k.sub) { ctx.globalAlpha = 0.75; ctx.fillText(k.sub, tx, foot + px * 2 + 9); ctx.globalAlpha = 1; }
     });
 
-    if(_dragAnchorPx!==null&&_dragCurPx!==null){
-      const x0=Math.max(PAD.left,Math.min(_dragAnchorPx,_dragCurPx));
-      const x1=Math.min(W-PAD.right,Math.max(_dragAnchorPx,_dragCurPx));
-      ctx.save();
-      ctx.fillStyle='rgba(80,130,255,0.12)';
-      ctx.fillRect(x0,PAD.top,x1-x0,ph);
-      ctx.strokeStyle='rgba(80,130,255,0.4)';
-      ctx.lineWidth=1;
-      ctx.strokeRect(x0,PAD.top,x1-x0,ph);
-      ctx.restore();
-    }
-  }
-
-  function drawCrosshair(idx) {
-    if(!_toX||!_toY) return;
-    const H=canvas.height/devicePixelRatio;
-    const x=_toX(idx);
+    const limits = (opts.lines ? opts.lines() : []).filter(l => l.v >= y.min && l.v <= y.max);
     ctx.save();
-    ctx.strokeStyle='rgba(200,200,200,0.25)'; ctx.lineWidth=1;
-    ctx.setLineDash([3,4]);
-    ctx.beginPath(); ctx.moveTo(x,PAD.top); ctx.lineTo(x,H-PAD.bottom); ctx.stroke();
-    ctx.setLineDash([]);
-    _series.forEach(s=>{
-      if(s.hidden) return;
-      if(s.axis==='right'){
-        const rv=s.data[idx];
-        if(rv==null||!_toYR) return;
-        ctx.beginPath(); ctx.arc(x,_toYR(rv),3.5,0,Math.PI*2);
-        ctx.fillStyle=s.color; ctx.fill();
-        return;
-      }
-      const v=s.data[idx]; if(!v||v<=0) return;
-      ctx.beginPath(); ctx.arc(x,_toY(v),4,0,Math.PI*2);
-      ctx.fillStyle=s.color; ctx.fill();
-      ctx.strokeStyle='rgba(0,0,0,0.3)'; ctx.lineWidth=1.5; ctx.stroke();
-    });
+    ctx.setLineDash([6, 4]); ctx.lineCap = 'butt';
+    limits.forEach(l => { ctx.strokeStyle = paint(l.ink, 0.75); rule(x0, toY(l.v), x1, toY(l.v)); });
     ctx.restore();
+
+    ctx.save();
+    ctx.beginPath(); ctx.rect(x0, 0, pw + 1, foot + 1); ctx.clip();
+
+    fans.forEach(l => {
+      ctx.globalAlpha = strength(l.s);
+      shade(l.v.data, i => toR(l.v.data[i]), foot, paint(l.ink, 0.16));
+      stroke(l.v.data, toR, l.ink, 1.5);
+    });
+
+    // Under one or two lines a wash gives the shape some body. Under five it
+    // is mud.
+    main.forEach(l => {
+      const v = l.v.data, below = l.s.over == null ? null : _now.v[l.s.over].data;
+      ctx.globalAlpha = strength(l.s);
+      if (l.v.lo && l.v.hi)
+        shade(v, i => toY(l.v.hi[i]), i => toY(l.v.lo[i]), paint(l.ink, main.length > 2 && _only !== l.s.label ? 0.09 : 0.24));
+      else if (below)
+        shade(v, i => toY(v[i]), i => toY(below[i] == null ? v[i] : below[i]), paint(l.ink, 0.22));
+      else if (main.length < 3) {
+        const g = ctx.createLinearGradient(0, y0, 0, y1);
+        g.addColorStop(0, paint(l.ink, 0.24)); g.addColorStop(1, paint(l.ink, 0.02));
+        shade(v, i => toY(v[i]), y1, g);
+      }
+    });
+    main.forEach(l => {
+      ctx.globalAlpha = strength(l.s);
+      stroke(l.v.data, toY, l.ink, _only === l.s.label ? 2.5 : 1.8);
+    });
+    ctx.globalAlpha = 1;
+
+    ctx.setLineDash([4, 4]); ctx.lineCap = 'butt'; ctx.lineWidth = 1; ctx.strokeStyle = paint(LOOK.hot, 0.8);
+    _view.marks.forEach(t => { if (t >= a && t <= b) rule(toX(t), y0, toX(t), foot); });
+    ctx.setLineDash([]);
+
+    // On top of the lines and set off from them, or they would run through it.
+    ctx.textAlign = 'left'; ctx.lineWidth = 3; ctx.lineJoin = 'round';
+    limits.forEach(l => {
+      ctx.strokeStyle = paint(LOOK.card, 0.85); ctx.fillStyle = paint(l.ink);
+      ctx.strokeText(l.text, x0 + 4, toY(l.v) - 5);
+      ctx.fillText(l.text, x0 + 4, toY(l.v) - 5);
+    });
+
+    if (_drag) {
+      const d0 = Math.min(_drag.from, _drag.to), d1 = Math.max(_drag.from, _drag.to);
+      ctx.fillStyle = paint(LOOK.accent, 0.14); ctx.fillRect(d0, y0, d1 - d0, foot - y0);
+      ctx.strokeStyle = paint(LOOK.accent, 0.55); ctx.lineWidth = 1; ctx.strokeRect(d0, y0, d1 - d0, foot - y0);
+    }
+    ctx.restore();
+
+    if (_point !== null) crosshair(nearest(_point));
   }
 
-  function pxToIdx(clientX, rect) {
-    const {start,end}=viewSlice();
-    const pw=rect.width-PAD.left-PAD.right;
-    if(!(pw>0)) return start;
-    const vLen=end-start;
-    const rel=clientX-rect.left-PAD.left;
-    return start+Math.max(0,Math.min(vLen,Math.round(rel/pw*vLen)));
+  function crosshair(i) {
+    if (i === null) return;
+    const x = _g.toX(_now.t[i]);
+    ctx.strokeStyle = paint(LOOK.text, 0.35); ctx.lineWidth = 1;
+    rule(Math.round(x) + 0.5, _g.y0, Math.round(x) + 0.5, _g.foot);
+    _g.shown.forEach(l => { if (l.v.data[i] != null) dot(x, _g.yOf(l)(l.v.data[i]), l.ink, 3.5); });
   }
 
-  canvas.addEventListener('mousedown', e=>{
-    if(e.button!==0||!_labels.length) return;
-    const r=canvas.getBoundingClientRect();
-    _dragAnchorPx=e.clientX-r.left;
-    _dragCurPx=_dragAnchorPx;
-  });
+  // ── Pointer ─────────────────────────────────────────────────────────────
+  // Pointer events rather than mouse events, so a finger works too. A mouse
+  // drag selects a range to zoom into. A finger sliding along the chart reads
+  // values, because on a phone that is the only way to: there is no hovering.
+  // `touch-action: pan-y` in the stylesheet leaves vertical swipes to the
+  // page, so the chart is never a trap while scrolling.
 
-  canvas.addEventListener('mousemove', e=>{
-    if(!_labels.length||!_toX) return;
-    const r=canvas.getBoundingClientRect();
-    const px=e.clientX-r.left;
+  function timeAt(clientX) {
+    const r = canvas.getBoundingClientRect(), [a, b] = _view.win.range();
+    const pw = r.width - EDGE.left - EDGE.right;
+    const f = pw > 0 ? (clientX - r.left - EDGE.left) / pw : 0;
+    return a + Math.max(0, Math.min(1, f)) * (b - a);
+  }
 
-    if(_dragAnchorPx!==null){
-      _dragCurPx=px;
-      scheduleDraw(pxToIdx(e.clientX,r));
-      tip.style.display='none';
+  // The point nearest to a moment, or null when none is in view.
+  function nearest(t) {
+    if (!_now || _now.last < _now.first) return null;
+    const ts = _now.t;
+    let i = indexFrom(ts, t);
+    if (i > 0 && (i >= ts.length || t - ts[i-1] <= ts[i] - t)) i--;
+    return Math.max(_now.first, Math.min(_now.last, i));
+  }
+
+  function hide() {
+    tip.style.display = 'none';
+    if (_view.win) _view.win.point(null);
+  }
+
+  function showTip(e, head, rows) {
+    tip.textContent = '';
+    tip.appendChild(E('div', { class: 'th-tip-head' }, [ head ]));
+    if (rows.length) tip.appendChild(E('div', { class: 'th-tip-rows' }, rows));
+    tip.style.display = 'block';
+    const r = box.getBoundingClientRect(), w = tip.offsetWidth, h = tip.offsetHeight;
+    let x = e.clientX + 16, y = e.clientY - h / 2;
+    if (x + w > r.right) x = e.clientX - w - 16;
+    // Above the finger rather than under it.
+    if (e.pointerType === 'touch') { x = e.clientX - w / 2; y = e.clientY - h - 28; }
+    // Inside the window, not inside the chart: the low ones are lower than a
+    // tooltip is tall.
+    x = Math.max(8, Math.min(x, window.innerWidth  - w - 8));
+    y = Math.max(8, Math.min(y, window.innerHeight - h - 8));
+    tip.style.left = Math.round(x - r.left) + 'px';
+    tip.style.top  = Math.round(y - r.top)  + 'px';
+  }
+
+  function readAt(e) {
+    const t = timeAt(e.clientX), [a, b] = _view.win.range();
+
+    // In the middle of an outage: say so, instead of showing the nearest
+    // reading as if it belonged there. It can be a day away.
+    const hole = _view.breaks[indexFrom(_times, t)], near = (b - a) / 100;
+    if (Array.isArray(hole) && t > hole[0] + near && t < hole[1] - near) {
+      _view.win.point(null);
+      showTip(e, fmtDT(hole[0]) + ' – ' + fmtDT(hole[1]), [ E('span', {}, [ _('nothing was recorded') ]) ]);
       return;
     }
 
-    const idx=pxToIdx(e.clientX,r);
-    scheduleDraw(idx);
+    const i = nearest(t);
+    if (i === null) { hide(); return; }
+    _view.win.point(_now.t[i]);
+    // Not deferred to the next frame like the drawing: it is cheap, and it
+    // would lag behind the cursor.
+    const rows = [], from = _now.at[i][0], to = _now.at[i][1];
+    _g.shown.forEach(l => rows.push(
+      E('span', { class: 'th-tip-key', style: 'background:' + paint(l.ink) }),
+      E('span', {}, [ l.s.label ]),
+      E('span', { class: 'th-tip-val' }, [
+        opts.text(l.s, l.v.data[i], l.v.lo && l.v.lo[i], l.v.hi && l.v.hi[i]) ])));
+    showTip(e, _view.title ? _view.title(from, to) : fmtDT(_times[to]), rows);
+  }
 
-    // Tooltip content/position stay synchronous — they are cheap, and
-    // deferring them to the next frame makes the tooltip lag the cursor.
-    let html='<div style="margin-bottom:4px;color:var(--th-dim);font-size:10.5px">'+escHtml(fmtDT(_labels[idx]))+'</div>';
-    _series.forEach(s=>{
-      if(s.hidden) return;
-      const v=s.data[idx];
-      const txt = (s.axis==='right')
-        ? '<strong>'+escHtml(fmtRpm(v))+'</strong>'
-        : (v&&v>0?'<strong>'+parseFloat(v).toFixed(1)+'°C</strong>':'—');
-      html+='<div><span style="color:'+escHtml(s.color)+'">●</span> '
-          +'<span style="color:var(--th-dim)">'+escHtml(s.label)+'</span> '
-          +txt+'</div>';
-    });
-    tip.innerHTML=html; tip.style.display='block';
-    const tw=tip.offsetWidth, th2=tip.offsetHeight;
-    let tx=e.clientX+16, ty=e.clientY-th2/2;
-    if(tx+tw+10>window.innerWidth) tx=e.clientX-tw-16;
-    ty=Math.max(8,Math.min(ty,window.innerHeight-th2-8));
-    tip.style.left=tx+'px'; tip.style.top=ty+'px';
+  function clampPx(e) {
+    const r = canvas.getBoundingClientRect();
+    return Math.max(EDGE.left, Math.min(r.width - EDGE.right, e.clientX - r.left));
+  }
+
+  canvas.addEventListener('pointerdown', e => {
+    if (!_times.length || !_view.win) return;
+    if (e.pointerType === 'touch') { readAt(e); return; }
+    if (e.button !== 0) return;
+    _drag = { from: clampPx(e), to: clampPx(e), x: e.clientX };
+    // Keeps the drag alive when the pointer leaves the chart on the way.
+    if (canvas.setPointerCapture && e.pointerId != null)
+      try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
   });
 
-  canvas.addEventListener('mouseup', e=>{
-    if(_dragAnchorPx===null) return;
-    const r=canvas.getBoundingClientRect();
-    const endPx=e.clientX-r.left;
-    const dx=Math.abs(endPx-_dragAnchorPx);
-
-    if(dx>12&&_labels.length>4){
-      const {start,end}=viewSlice();
-      const vLen=end-start;
-      const pw=r.width-PAD.left-PAD.right;
-      if(pw>0){
-        const relA=_dragAnchorPx-PAD.left, relB=endPx-PAD.left;
-        const i0=start+Math.max(0,Math.min(vLen,Math.round(Math.min(relA,relB)/pw*vLen)));
-        const i1=start+Math.max(0,Math.min(vLen,Math.round(Math.max(relA,relB)/pw*vLen)));
-        if(i1-i0>=2){
-          _zoomStart=i0; _zoomEnd=i1;
-          if(resetBtn) resetBtn.style.display='block';
-        }
-      }
+  canvas.addEventListener('pointermove', e => {
+    if (!_times.length || !_view.win) return;
+    if (_drag) {
+      _drag.to = clampPx(e);
+      hide();
+      redraw();
+      return;
     }
-    _dragAnchorPx=null; _dragCurPx=null;
-    scheduleDraw();
+    readAt(e);
   });
 
-  canvas.addEventListener('mouseleave',()=>{
-    tip.style.display='none';
-    if(_dragAnchorPx!==null){ _dragAnchorPx=null; _dragCurPx=null; }
-    scheduleDraw();
+  canvas.addEventListener('pointerup', e => {
+    if (!_drag) return;
+    const x0 = _drag.x;
+    _drag = null;
+    if (Math.abs(e.clientX - x0) > 12) {
+      const t0 = timeAt(Math.min(x0, e.clientX)), t1 = timeAt(Math.max(x0, e.clientX));
+      // Fewer than three readings is not a chart.
+      if (indexFrom(_times, t1 + 1) - indexFrom(_times, t0) >= 3) { _view.win.pick(t0, t1); return; }
+    }
+    redraw();
   });
 
-  canvas.addEventListener('dblclick',()=>{
-    _zoomStart=null; _zoomEnd=null;
-    if(resetBtn) resetBtn.style.display='none';
-    document.querySelectorAll('.th-range-btn').forEach((b,i)=>{
-      b.className='th-range-btn'+(i===2?' th-active':'');
-    });
-    scheduleDraw();
+  canvas.addEventListener('pointercancel', () => { _drag = null; hide(); });
+  canvas.addEventListener('pointerleave', e => {
+    // Lifting a finger counts as leaving; what it was reading should stay.
+    if (e.pointerType === 'touch') return;
+    _drag = null;
+    hide();
   });
+  canvas.addEventListener('dblclick', () => { if (_view.win) _view.win.last(0); });
 
-  const _roTemp = new ResizeObserver(()=>{ resize(); scheduleDraw(); });
-  _roTemp.observe(canvas.parentElement);
+  // …until the next touch anywhere else.
+  const elsewhere = e => {
+    if (e.pointerType === 'touch' && e.target !== canvas && tip.style.display === 'block') hide();
+  };
+  document.addEventListener('pointerdown', elsewhere);
+
+  const _ro = new ResizeObserver(() => { resize(); draw(); });
+  _ro.observe(box);
   resize();
 
-  return {
-    update(labels, series) {
-      _labels=labels; _series=series;
-      if(_zoomStart!==null){
-        _zoomStart=Math.max(0,Math.min(_zoomStart,labels.length-2));
-        _zoomEnd=Math.max(_zoomStart+1,Math.min(_zoomEnd,labels.length-1));
+  const chart = {
+    redraw,
+    pointed(t) {
+      if (t === _point) return;
+      _point = t;
+      redraw();
+    },
+    // Makes one line stand out from the rest; null for none.
+    only(label) { if (label !== _only) { _only = label; redraw(); } },
+    update(times, series, view) {
+      _times = times || []; _series = series || [];
+      if (view) {
+        if (_view.win && _view.win !== view.win) _view.win.leave(chart);
+        _view = Object.assign({ breaks: {}, marks: [], title: null }, view);
+        _view.win.join(chart);
       }
-      draw();
-    },
-    resetZoom() {
-      _zoomStart=null; _zoomEnd=null;
-      if(resetBtn) resetBtn.style.display='none';
-      draw();
-    },
-    zoomTo(secsAgo) {
-      if(!_labels.length) return;
-      if(!secsAgo){ _zoomStart=null; _zoomEnd=null; if(resetBtn) resetBtn.style.display='none'; draw(); return; }
-      const cutoff = (_labels[_labels.length-1]) - secsAgo;
-      let start=0;
-      for(let i=0;i<_labels.length;i++){ if(_labels[i]>=cutoff){ start=i; break; } }
-      _zoomStart=start; _zoomEnd=_labels.length-1;
-      if(resetBtn) resetBtn.style.display='block';
       draw();
     },
     destroy() {
-      if(_rafId!==null){ cancelAnimationFrame(_rafId); _rafId=null; }
-      _roTemp.disconnect();
+      if (_rafId !== null) { cancelAnimationFrame(_rafId); _rafId = null; }
+      if (_view.win) _view.win.leave(chart);
+      document.removeEventListener('pointerdown', elsewhere);
+      _ro.disconnect();
     }
   };
+  return chart;
 }
 
-// ── Uptime chart (simplified, no zoom) ───────────────────────────────────
-function makeUptimeChart(canvas, tip) {
-  const ctx = canvas.getContext('2d');
-  const PAD = { top:8, right:14, bottom:36, left:52 };
-  let _pts=[];
-  let _toX, _toY, _yMax;
-
-  // Uptime rises monotonically between reboots, so ANY decrease is a reboot.
-  // The old test (u < prev.u * 0.5) missed every reboot where the router had
-  // been up less than twice the sample gap — e.g. up 20 min, reboot, up 15 min.
-  // The 60s slack absorbs clock adjustments without producing false marks.
-  function isReboot(cur, prev) { return cur.u < prev.u - 60; }
-
-  function resize() {
-    const r=canvas.parentElement.getBoundingClientRect();
-    canvas.width =Math.max(1, r.width *devicePixelRatio);
-    canvas.height=Math.max(1, r.height*devicePixelRatio);
-    ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);
-  }
-
-  function fmtUptime(secs) {
-    if(secs<3600)  return Math.round(secs/60)+'m';
-    if(secs<86400) return (secs/3600).toFixed(1)+'h';
-    return (secs/86400).toFixed(1)+'d';
-  }
-
-  function draw() {
-    const W=canvas.width/devicePixelRatio, H=canvas.height/devicePixelRatio;
-    const pw=W-PAD.left-PAD.right, ph=H-PAD.top-PAD.bottom;
-    ctx.clearRect(0,0,W,H);
-    if(!_pts.length) return;
-
-    // Single-pass max — avoids spread-onto-stack (stack overflow risk for
-    // large arrays) and eliminates the intermediate allU array allocation.
-    let uMax=3600;
-    for(let j=0;j<_pts.length;j++) if(_pts[j].u>uMax) uMax=_pts[j].u;
-    _yMax=uMax;
-
-    const len=_pts.length;
-    _toX=i=>PAD.left+(i/Math.max(len-1,1))*pw;
-    _toY=u=>PAD.top+(1-(u/_yMax))*ph;
-
-    const tickC='rgba(128,128,128,0.6)', gridC='rgba(128,128,128,0.10)';
-
-    for(let i=0;i<=2;i++){
-      const frac=i/2, y=PAD.top+ph*(1-frac), val=_yMax*frac;
-      ctx.strokeStyle=gridC; ctx.lineWidth=1;
-      ctx.beginPath(); ctx.moveTo(PAD.left,y); ctx.lineTo(PAD.left+pw,y); ctx.stroke();
-      ctx.fillStyle=tickC; ctx.font='9px monospace'; ctx.textAlign='right';
-      ctx.fillText(fmtUptime(val), PAD.left-4, y+3);
-    }
-
-    ctx.textAlign='center';
-    const sx=Math.max(1,Math.ceil(len/4));
-    for(let i=0;i<len;i+=sx){
-      const d=new Date(_pts[i].ts*1000);
-      const hh=String(d.getHours()).padStart(2,'0'), mm=String(d.getMinutes()).padStart(2,'0');
-      ctx.fillStyle=tickC; ctx.font='9px monospace';
-      ctx.fillText(hh+':'+mm, _toX(i), H-18);
-      ctx.fillStyle='rgba(128,128,128,0.38)';
-      ctx.fillText(d.getDate()+' '+MONTHS[d.getMonth()], _toX(i), H-6);
-    }
-
-    ctx.beginPath();
-    let go=false;
-    for(let i=0;i<_pts.length;i++){
-      const u=_pts[i].u;
-      if(i>0&&isReboot(_pts[i],_pts[i-1])){ go=false; }
-      go?ctx.lineTo(_toX(i),_toY(u)):(ctx.moveTo(_toX(i),_toY(u)),go=true);
-    }
-    ctx.strokeStyle='#7c9cbf'; ctx.lineWidth=1.5; ctx.stroke();
-
-    ctx.save();
-    ctx.setLineDash([3,3]);
-    ctx.strokeStyle='rgba(180,80,80,0.5)';
-    ctx.lineWidth=1;
-    for(let i=1;i<_pts.length;i++){
-      if(isReboot(_pts[i],_pts[i-1])){
-        ctx.beginPath();
-        ctx.moveTo(_toX(i),PAD.top);
-        ctx.lineTo(_toX(i),PAD.top+ph);
-        ctx.stroke();
-      }
-    }
-    ctx.setLineDash([]);
-    ctx.restore();
-  }
-
-  canvas.addEventListener('mousemove', e=>{
-    if(!_pts.length||!_toX) return;
-    const r=canvas.getBoundingClientRect();
-    const pw=r.width-PAD.left-PAD.right;
-    if(!(pw>0)) return;
-    const idx=Math.max(0,Math.min(_pts.length-1,
-      Math.round((e.clientX-r.left-PAD.left)/pw*(_pts.length-1))));
-    const pt=_pts[idx];
-    if(!pt) return;
-    const uStr=fmtUptimeLong(pt.u);
-    tip.innerHTML='<div style="margin-bottom:2px;color:var(--th-dim);font-size:10.5px">'+escHtml(fmtDT(pt.ts))+'</div>'
-      +'<div>⏱ Uptime <strong>'+escHtml(uStr)+'</strong></div>';
-    tip.style.display='block';
-    const tw=tip.offsetWidth, th2=tip.offsetHeight;
-    let tx=e.clientX+16, ty=e.clientY-th2/2;
-    if(tx+tw+10>window.innerWidth) tx=e.clientX-tw-16;
-    ty=Math.max(8,Math.min(ty,window.innerHeight-th2-8));
-    tip.style.left=tx+'px'; tip.style.top=ty+'px';
-  });
-  canvas.addEventListener('mouseleave',()=>{ tip.style.display='none'; });
-
-  const _roUptime = new ResizeObserver(()=>{ resize(); draw(); });
-  _roUptime.observe(canvas.parentElement);
-  resize();
-
-  return {
-    update(pts){ _pts=pts||[]; resize(); draw(); },
-    destroy() { _roUptime.disconnect(); }
-  };
-}
-
-// ── Fan RPM chart ─────────────────────────────────────────────────────────
-// Multi-series like the temperature chart but without zoom, and with a floor
-// of 0 rather than an auto-scaled minimum: a fan dropping to zero is the
-// signal you want to see, and a min-scaled axis would hide it.
-// One line chart, used for both the fan RPM series and the CPU/memory series.
-// They differ only in the y-axis and how a value is spelled in the tooltip, so
-// those are options rather than a second near-identical 110-line copy.
-//
-//   fmt        how a value reads in the tooltip
-//   fixedMax   pin the axis (100 for percentages); null autoscales
-//   stepRound  autoscale granularity, ignored when fixedMax is set
-//   ticks      how many horizontal gridlines
-function makeLineChart(canvas, tip, opts) {
-  const O = opts || {};
-  const FMT   = O.fmt || fmtRpm;
-  const STEP  = O.stepRound || 500;
-  const TICKS = O.ticks || 2;
-  const RESET = O.resetBtn || null;
-  const ctx = canvas.getContext('2d');
-  const PAD = { top:10, right:14, bottom:36, left:52 };
-  let _labels=[], _series=[], _toX, _toY, _yMax=O.fixedMax || STEP*2;
-  let _rafId=null, _hover=null;
-  // Drag to zoom, double-click to reset — the same interaction the
-  // temperature chart has. Indices into _labels, null when showing everything.
-  let _zoomStart=null, _zoomEnd=null;
-  let _dragAnchorPx=null, _dragCurPx=null;
-
-  function viewSlice() {
-    if (_zoomStart !== null && _zoomEnd !== null)
-      return { start:_zoomStart, end:_zoomEnd };
-    return { start:0, end:Math.max(0, _labels.length-1) };
-  }
-  function showReset(on) { if (RESET) RESET.style.display = on ? 'block' : 'none'; }
-  function pxToIdx(clientX, r) {
-    const { start, end } = viewSlice();
-    const pw = r.width - PAD.left - PAD.right;
-    if (!(pw > 0)) return start;
-    const rel = clientX - r.left - PAD.left;
-    return start + Math.max(0, Math.min(end-start, Math.round(rel/pw*(end-start))));
-  }
-
-  function resize() {
-    const r=canvas.parentElement.getBoundingClientRect();
-    canvas.width =Math.max(1, r.width *devicePixelRatio);
-    canvas.height=Math.max(1, r.height*devicePixelRatio);
-    ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);
-  }
-  function scheduleDraw(h) {
-    _hover = (h === undefined) ? null : h;
-    if (_rafId !== null) return;
-    _rafId = requestAnimationFrame(()=>{ _rafId=null; draw(); if(_hover!==null) crosshair(_hover); });
-  }
-
-  function draw() {
-    const W=canvas.width/devicePixelRatio, H=canvas.height/devicePixelRatio;
-    const pw=W-PAD.left-PAD.right, ph=H-PAD.top-PAD.bottom;
-    ctx.clearRect(0,0,W,H);
-    if(!_labels.length||!_series.length) return;
-
-    const {start,end}=viewSlice();
-    const vLen=end-start;
-
-    // Autoscale over the VISIBLE slice, not the whole series — zooming into a
-    // quiet stretch of a fan chart should fill the axis with it, not leave it
-    // flat at the bottom because of a spike somewhere off-screen. A pinned
-    // axis (percentages) ignores this by design.
-    let mx=0;
-    _series.forEach(s=>{ if(s.hidden) return;
-      for(let i=start;i<=end;i++){ const v=s.data[i]; if(v!=null&&v>mx) mx=v; } });
-    _yMax = (O.fixedMax != null) ? O.fixedMax
-          : (mx>0 ? Math.ceil(mx/STEP)*STEP : STEP*2);
-
-    const len=_labels.length;
-    _toX=i=>PAD.left+((i-start)/Math.max(vLen,1))*pw;
-    _toY=v=>PAD.top+(1-(v/_yMax))*ph;
-
-    const tickC='rgba(128,128,128,0.6)', gridC='rgba(128,128,128,0.10)';
-    for(let i=0;i<=TICKS;i++){
-      const frac=i/TICKS, y=PAD.top+ph*(1-frac);
-      ctx.strokeStyle=gridC; ctx.lineWidth=1;
-      ctx.beginPath(); ctx.moveTo(PAD.left,y); ctx.lineTo(PAD.left+pw,y); ctx.stroke();
-      ctx.fillStyle=tickC; ctx.font='9px monospace'; ctx.textAlign='right';
-      ctx.fillText(Math.round(_yMax*frac), PAD.left-4, y+3);
-    }
-    ctx.textAlign='center';
-    const sx=Math.max(1,Math.ceil((vLen+1)/4));
-    for(let i=start;i<=end;i+=sx){
-      const d=new Date(_labels[i]*1000);
-      const hh=String(d.getHours()).padStart(2,'0'), mm=String(d.getMinutes()).padStart(2,'0');
-      ctx.fillStyle=tickC; ctx.font='9px monospace';
-      ctx.fillText(hh+':'+mm, _toX(i), H-18);
-      ctx.fillStyle='rgba(128,128,128,0.38)';
-      ctx.fillText(d.getDate()+' '+MONTHS[d.getMonth()], _toX(i), H-6);
-    }
-
-    _series.forEach(s=>{
-      if(s.hidden) return;
-      ctx.beginPath(); let go=false;
-      for(let i=start;i<=end;i++){
-        const v=s.data[i];
-        // null = no reading (no tachometer; or, for CPU, the first sample
-        // after a reboot with no baseline to subtract from) — break the line.
-        // 0 is a REAL value, plotted on the floor: a stopped fan and an idle
-        // CPU are both exactly the thing worth being able to see.
-        if(v==null){ go=false; continue; }
-        go?ctx.lineTo(_toX(i),_toY(v)):(ctx.moveTo(_toX(i),_toY(v)),go=true);
-      }
-      ctx.strokeStyle=s.color; ctx.lineWidth=1.8; ctx.stroke();
-    });
-
-    // The drag selection, painted last so it sits over the lines.
-    if(_dragAnchorPx!==null&&_dragCurPx!==null){
-      const x0=Math.max(PAD.left,Math.min(_dragAnchorPx,_dragCurPx));
-      const x1=Math.min(W-PAD.right,Math.max(_dragAnchorPx,_dragCurPx));
-      if(x1>x0){
-        ctx.fillStyle=getComputedStyle(document.documentElement)
-          .getPropertyValue('--th-sel-bg')||'rgba(80,130,255,0.15)';
-        ctx.fillRect(x0,PAD.top,x1-x0,ph);
-        ctx.strokeStyle=getComputedStyle(document.documentElement)
-          .getPropertyValue('--th-sel-bd')||'rgba(80,130,255,0.45)';
-        ctx.lineWidth=1;
-        ctx.strokeRect(x0+0.5,PAD.top+0.5,x1-x0-1,ph-1);
-      }
-    }
-  }
-
-  function crosshair(idx) {
-    if(!_toX||!_toY) return;
-    const sl=viewSlice();
-    if(idx<sl.start||idx>sl.end) return;
-    const H=canvas.height/devicePixelRatio;
-    const x=_toX(idx);
-    ctx.save();
-    ctx.strokeStyle='rgba(200,200,200,0.25)'; ctx.lineWidth=1; ctx.setLineDash([3,4]);
-    ctx.beginPath(); ctx.moveTo(x,PAD.top); ctx.lineTo(x,H-PAD.bottom); ctx.stroke();
-    ctx.setLineDash([]);
-    _series.forEach(s=>{
-      if(s.hidden) return;
-      const v=s.data[idx]; if(v==null) return;
-      ctx.beginPath(); ctx.arc(x,_toY(v),3.5,0,Math.PI*2);
-      ctx.fillStyle=s.color; ctx.fill();
-    });
-    ctx.restore();
-  }
-
-  canvas.addEventListener('mousedown', e=>{
-    if(e.button!==0||!_labels.length) return;
-    const r=canvas.getBoundingClientRect();
-    _dragAnchorPx=e.clientX-r.left;
-    _dragCurPx=_dragAnchorPx;
-  });
-
-  canvas.addEventListener('mouseup', e=>{
-    if(_dragAnchorPx===null) return;
-    const r=canvas.getBoundingClientRect();
-    const endPx=e.clientX-r.left;
-    const dx=Math.abs(endPx-_dragAnchorPx);
-
-    // A short drag is a click, not a selection, and a selection narrower than
-    // three points is not a chart.
-    if(dx>12&&_labels.length>4){
-      const {start,end}=viewSlice();
-      const vLen=end-start;
-      const pw=r.width-PAD.left-PAD.right;
-      if(pw>0){
-        const relA=_dragAnchorPx-PAD.left, relB=endPx-PAD.left;
-        const i0=start+Math.max(0,Math.min(vLen,Math.round(Math.min(relA,relB)/pw*vLen)));
-        const i1=start+Math.max(0,Math.min(vLen,Math.round(Math.max(relA,relB)/pw*vLen)));
-        if(i1-i0>=2){ _zoomStart=i0; _zoomEnd=i1; showReset(true); }
-      }
-    }
-    _dragAnchorPx=null; _dragCurPx=null;
-    scheduleDraw();
-  });
-
-  canvas.addEventListener('dblclick', ()=>{
-    _zoomStart=null; _zoomEnd=null; showReset(false);
-    scheduleDraw();
-  });
-
-  canvas.addEventListener('mousemove', e=>{
-    if(!_labels.length||!_toX) return;
-    const r=canvas.getBoundingClientRect();
-    const pw=r.width-PAD.left-PAD.right;
-    if(!(pw>0)) return;
-
-    if(_dragAnchorPx!==null){
-      _dragCurPx=e.clientX-r.left;
-      scheduleDraw(pxToIdx(e.clientX,r));
-      tip.style.display='none';
-      return;
-    }
-
-    const idx=pxToIdx(e.clientX,r);
-    scheduleDraw(idx);
-    let html='<div style="margin-bottom:4px;color:var(--th-dim);font-size:10.5px">'+escHtml(fmtDT(_labels[idx]))+'</div>';
-    _series.forEach(s=>{
-      if(s.hidden) return;
-      html+='<div><span style="color:'+escHtml(s.color)+'">●</span> '
-          +'<span style="color:var(--th-dim)">'+escHtml(s.label)+'</span> '
-          +'<strong>'+escHtml(FMT(s.data[idx]))+'</strong></div>';
-    });
-    tip.innerHTML=html; tip.style.display='block';
-    const tw=tip.offsetWidth, th2=tip.offsetHeight;
-    let tx=e.clientX+16, ty=e.clientY-th2/2;
-    if(tx+tw+10>window.innerWidth) tx=e.clientX-tw-16;
-    ty=Math.max(8,Math.min(ty,window.innerHeight-th2-8));
-    tip.style.left=tx+'px'; tip.style.top=ty+'px';
-  });
-  canvas.addEventListener('mouseleave',()=>{
-    tip.style.display='none';
-    // Abandon a drag that left the canvas, or the selection stays painted and
-    // the next click zooms to somewhere the pointer never was.
-    if(_dragAnchorPx!==null){ _dragAnchorPx=null; _dragCurPx=null; }
-    scheduleDraw();
-  });
-
-  const _ro = new ResizeObserver(()=>{ resize(); scheduleDraw(); });
-  _ro.observe(canvas.parentElement);
-  resize();
-
-  return {
-    update(labels, series){
-      _labels=labels||[]; _series=series||[];
-      // A refresh arrives every ten minutes and the series grows. Clamp an
-      // existing zoom into the new bounds rather than dropping it, or the
-      // chart silently jumps back to full range while someone is reading it.
-      if(_zoomStart!==null){
-        if(_labels.length<4){ _zoomStart=null; _zoomEnd=null; showReset(false); }
-        else {
-          _zoomStart=Math.max(0,Math.min(_zoomStart,_labels.length-2));
-          _zoomEnd=Math.max(_zoomStart+1,Math.min(_zoomEnd,_labels.length-1));
-        }
-      }
-      resize(); draw();
-    },
-    // Driven by the 24h / 7d / 30d buttons, so one click sets every chart on
-    // the page to the same window. By TIMESTAMP, not index: these series do
-    // not all have the same number of points — sys-history.tsv starts the day
-    // the package is upgraded, while the temperatures go back a month — so
-    // sharing an index would line up two different moments.
-    zoomTo(secsAgo){
-      if(!_labels.length) return;
-      if(!secsAgo){ _zoomStart=null; _zoomEnd=null; showReset(false); draw(); return; }
-      const cutoff=(_labels[_labels.length-1]||0)-secsAgo;
-      let i=0;
-      while(i<_labels.length-2&&_labels[i]<cutoff) i++;
-      if(i>=_labels.length-2){ _zoomStart=null; _zoomEnd=null; showReset(false); draw(); return; }
-      _zoomStart=i; _zoomEnd=_labels.length-1;
-      showReset(true);
-      draw();
-    },
-    resetZoom(){ _zoomStart=null; _zoomEnd=null; showReset(false); draw(); },
-    destroy(){ if(_rafId!==null){ cancelAnimationFrame(_rafId); _rafId=null; } _ro.disconnect(); }
-  };
+// ── The three vertical scales ─────────────────────────────────────────────
+function tempScale(lo, hi) {
+  if (lo === null) { lo = 20; hi = 80; }
+  // A threshold just above the readings is worth the room: it is what they
+  // are being compared with.
+  [TH.warn, TH.crit].forEach(t => { if (t >= lo && t <= hi + 5) hi = Math.max(hi, t + 2); });
+  // The ends need not be labelled lines themselves, or a year between 39 and
+  // 91 degrees would be drawn on a scale from 20 to 100.
+  const step = Math.max(1, niceStep(Math.max(hi - lo, 8), 5)), q = Math.min(step, 5);
+  const min = Math.max(0, Math.floor((lo - 1) / q) * q);
+  const max = Math.ceil((hi + 1) / q) * q;
+  const ticks = [];
+  for (let v = Math.ceil(min / step) * step; v <= max; v += step) ticks.push({ v: v, text: v + '°' });
+  return { min: min, max: max, ticks: ticks };
 }
 
 // Percentages, so the axis is pinned to 0-100. Autoscaling it would make a
 // router idling at 3% look identical to one pinned at 100%, which is the
 // opposite of what this chart is for.
-function makeSysChart(canvas, tip, resetBtn) {
-  return makeLineChart(canvas, tip, { fmt: fmtPct, fixedMax: 100, ticks: 4, resetBtn });
+function pctScale() {
+  return { min: 0, max: 100, ticks: [0,25,50,75,100].map(v => ({ v: v, text: v + '%' })) };
+}
+
+function uptimeScale(lo, hi) {
+  const H = 3600, D = 86400;
+  const top = Math.max(hi || 0, H);
+  const step = [900,1800,H,2*H,3*H,6*H,12*H,D,2*D,3*D,5*D,7*D,10*D,14*D,30*D,60*D,90*D,180*D]
+    .find(s => top / s <= 3) || Math.ceil(top / (3 * 365 * D)) * 365 * D;
+  const ticks = [];
+  for (let v = 0; v < top + step; v += step)
+    ticks.push({ v: v, text: v < H ? v/60 + 'm' : v < D ? +(v/H).toFixed(1) + 'h' : v/D + 'd' });
+  return { min: 0, max: ticks[ticks.length-1].v, ticks: ticks };
+}
+
+// ── The daily summary ─────────────────────────────────────────────────────
+// temp-daily.tsv:  day  key  name  min  max  mean  n
+// See flush-temp-history.sh. The last column is missing in rows written before
+// 1.2.0.
+function parseDaily(text) {
+  const rows = [];
+  String(text || '').split('\n').forEach(line => {
+    const f = line.split('\t');
+    if (f.length < 6 || !/^\d{4}-\d\d-\d\d$/.test(f[0])) return;
+    const lo = parseFloat(f[3]), hi = parseFloat(f[4]), avg = parseFloat(f[5]);
+    if (isNaN(lo) || isNaN(hi) || isNaN(avg)) return;
+    rows.push({ day: f[0], key: f[1], name: f[2], lo: lo, hi: hi, avg: avg,
+                n: f.length > 6 ? parseInt(f[6], 10) || 0 : 0 });
+  });
+  return rows;
+}
+
+// One { avg, lo, hi } per name, each with a value for every day.
+//
+// Rows are matched by NAME first and only then by position. The file outlives
+// the sensor list: after a sensor has been added, position 3 is a different
+// one than it was last spring, while its name says what it is. The position
+// covers the opposite case, a sensor that has since been given a better name.
+function dailyColumns(rows, days, names, prefix) {
+  const at = {};
+  days.forEach((d, i) => { at[d] = i; });
+  const cols = names.map(() => ({ avg: days.map(() => null), lo: days.map(() => null),
+                                  hi: days.map(() => null), rank: [] }));
+  rows.forEach(r => {
+    if (r.key.slice(0, prefix.length) !== prefix || !/^\d+$/.test(r.key.slice(prefix.length))) return;
+    const pos = parseInt(r.key.slice(prefix.length), 10) - 1;
+    let i = (names[pos] === r.name) ? pos : names.indexOf(r.name), rank = 2;
+    if (i < 0) { i = pos; rank = 1; }
+    const c = cols[i], d = at[r.day];
+    if (!c || (c.rank[d] || 0) >= rank) return;
+    c.rank[d] = rank; c.avg[d] = r.avg; c.lo[d] = r.lo; c.hi[d] = r.hi;
+  });
+  return cols;
+}
+
+// ── The page's own parts ──────────────────────────────────────────────────
+// "CPU Temp" is "CPU" on a page about temperatures, which leaves the room to
+// the part of a name that tells it from the others. The whole name is in the
+// tooltip. Unless two of them would then read the same.
+function shortNames(names) {
+  const cut = names.map(n => String(n).replace(/\s+temp(erature)?$/i, ''));
+  return cut.every((n, i) => n && cut.indexOf(n) === i) ? cut : names;
+}
+
+// How many cards go side by side: as many as fit, but so that the rows come
+// out even. Seven and one left over looks like a mistake.
+function evenColumns(n, width, least, gap) {
+  const most = Math.max(1, Math.floor((width + gap) / (least + gap)));
+  return Math.ceil(n / Math.ceil(n / most));
+}
+
+// The last 24 hours of one reading as a line without axes. It fills the height
+// with its own range, but with no less than `least`, or half a degree of noise
+// would look like an event. Nor does it go below `floor`: a fan that stands
+// still is a line along the bottom, not one through the middle.
+function sparkline(times, data, now, least, floor) {
+  const t0 = now - 86400, at = [];
+  let lo = Infinity, hi = -Infinity;
+  times.forEach((t, i) => {
+    if (t < t0 || data[i] == null) return;
+    at.push(i); lo = Math.min(lo, data[i]); hi = Math.max(hi, data[i]);
+  });
+  if (at.length < 2) return '';
+  const span = Math.max(hi - lo, least), mid = (hi + lo + span) / 2;
+  const top = floor == null ? mid : Math.max(mid, floor + span);
+  const yOf = i => ((top - data[i]) / span * 100).toFixed(1);
+  const far = (i, j) => times[j] - times[i] > STALE_AFTER;
+  const d = at.map((i, k) => (k && !far(at[k-1], i) ? 'L' : 'M') +
+    ((times[i] - t0) / 864).toFixed(1) + ' ' + yOf(i)).join('');
+  const end = at[at.length-1];
+  return '<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><path d="' + d + '"/></svg>' +
+    (now - times[end] < STALE_AFTER ? '<i style="top:' + yOf(end) + '%"></i>' : '');
+}
+
+// One reading: what it is, what it says now, its last 24 hours and its
+// records. Sensors, fans, CPU and memory all use this one.
+//
+//   id, label, title, unit
+//   ink       CSS colour of its line in the chart below
+//   rows      which lines it has under the bar: hi, lo, av, md
+//   reset     { title, run(button) }, or nothing to reset
+//   over(on)  the pointer has come or gone
+const RECORDS = { hi: [ '↑', _('highest') ], lo: [ '↓', _('lowest') ], av: [ '~', _('average') ],
+                  md: [ '⚙\uFE0E', _('controlled by') ] };
+
+function makeCard(o) {
+  const num   = E('span', { class: 'th-val-num' }, '—');
+  const val   = E('div', { class: 'th-val' }, [ num, E('span', { class: 'th-unit' }, [ o.unit ]) ]);
+  const spark = E('div', { class: 'th-spark', title: _('The last 24 hours') });
+  const fill  = E('div', { class: 'th-bar-fill', style: 'width:0%' });
+  const rows  = {};
+  o.rows.forEach(k => {
+    const v = E('strong', {}, '—'), note = E('span', { class: 'th-stat-ts' });
+    const word = RECORDS[k][1];
+    rows[k] = { v: v, note: note, node: E('div', { class: 'th-stat th-' + k }, [
+      E('span', { class: 'th-arrow-' + k, title: word, 'aria-label': word }, [ RECORDS[k][0] ]), v, note ]) };
+  });
+  let again = null;
+  if (o.reset) {
+    again = E('button', { type: 'button', class: 'th-plain th-reset-minmax',
+                          title: o.reset.title, 'aria-label': o.reset.title }, '↺');
+    again.addEventListener('click', () => o.reset.run(again));
+  }
+  const node = E('div', { class: 'cbi-section th-card', id: o.id, style: '--th-mark:' + o.ink }, kids([
+    E('div', { class: 'th-label', title: o.title }, [ o.label ]),
+    E('div', { class: 'th-now' }, [ val, spark ]),
+    E('div', { class: 'th-bar' }, [ fill ]),
+    E('div', { class: 'th-stats' }, o.rows.map(k => rows[k].node)),
+    again
+  ]));
+  node.addEventListener('mouseenter', () => o.over(true));
+  node.addEventListener('mouseleave', () => o.over(false));
+
+  return {
+    node: node,
+    // text for the number, title for the exact one, part of 100 for the bar.
+    now(text, title, part, state) {
+      num.textContent = text;
+      val.title = title;
+      val.className = 'th-val' + (state === 'hot' ? ' th-c-hot' : state === 'warm' ? ' th-c-warn' : '');
+      node.className = 'cbi-section th-card' + (state ? ' th-' + state : '');
+      fill.style.width = Math.max(0, Math.min(100, part || 0)) + '%';
+    },
+    record(k, text, note, loud) {
+      if (!rows[k]) return;
+      rows[k].v.textContent = text;
+      rows[k].note.textContent = rows[k].note.title = note;
+      rows[k].node.classList.toggle('th-loud', !!loud);
+    },
+    trace(times, data, now, least, floor) { spark.innerHTML = sparkline(times, data, now, least, floor); }
+  };
+}
+
+// The names under a chart. Real buttons, so they are reached with Tab and
+// worked with Enter; what they stand for is said before what they do.
+//
+//   entries       { label, title, ink }
+//   toggle(i)     show or hide it
+//   over(i)       the pointer or the focus is on it; null when it has left
+function makeLegend(entries, prefix, toggle, over) {
+  const items = entries.map((e, i) => {
+    const b = E('button', {
+      type: 'button', class: 'th-plain th-legend-item', id: prefix + i, 'aria-pressed': 'true',
+      style: '--th-mark:' + e.ink,
+      title: (e.title ? e.title + '\n\n' : '') + _('Show or hide this line in the chart')
+    }, [ E('span', { class: 'th-legend-dot' }), e.label ]);
+    b.addEventListener('click', () => toggle(i));
+    [ 'mouseenter', 'focus' ].forEach(t => b.addEventListener(t, () => over(i)));
+    [ 'mouseleave', 'blur' ].forEach(t => b.addEventListener(t, () => over(null)));
+    return b;
+  });
+  return {
+    items: items,
+    paint(series) {
+      items.forEach((b, i) => {
+        const off = !!(series[i] && series[i].hidden);
+        b.classList.toggle('th-hidden', off);
+        b.setAttribute('aria-pressed', off ? 'false' : 'true');
+      });
+    }
+  };
+}
+
+function button(label, look, run) {
+  const b = E('button', { type: 'button', class: 'btn cbi-button' + (look ? ' ' + look : '') }, [ label ]);
+  if (run) b.addEventListener('click', () => run(b));
+  return b;
+}
+const DO = 'cbi-button-action important', DANGER = 'cbi-button-negative important';
+
+// Why something did not work, in words. A login that may only look is refused
+// everything that changes something. (An upgrade is no reason: rpcd gives the
+// open sessions the permissions of the new version when it reloads. Files
+// copied over by hand are one, and there signing in again helps.)
+const NOT_ALLOWED = _('this login is not allowed to do that. If it should be, sign out and in again.');
+function denied(e) { return /access denied|permission denied|not permitted|-32002/i.test(String((e && e.message) || e)); }
+function reason(e) {
+  return denied(e) ? NOT_ALLOWED : String((e && e.message) || e || _('unknown error'));
+}
+
+// One row of a form, with LuCI's own classes, so every theme lays it out like
+// the rest of its forms.
+function formRow(title, field, about, forId) {
+  const label = { class: 'cbi-value-title' };
+  if (forId) label.for = forId;
+  return E('div', { class: 'cbi-value' }, [
+    E('label', label, [ title ]),
+    E('div', { class: 'cbi-value-field' }, kids([
+      E('div', { class: 'th-row' }, field),
+      about ? (about.nodeType ? about : E('div', { class: 'cbi-value-description' }, [ about ])) : null
+    ]))
+  ]);
+}
+
+// A number with its unit. The id prefix keeps the labels' `for` attributes
+// unique across the page.
+function mkField(id, title, unit, value, min, max, about) {
+  const input = E('input', {
+    type: 'number', class: 'cbi-input-text', id: 'th-set-' + id,
+    min: String(min), max: String(max), step: '1', value: String(value)
+  });
+  return { input: input, node: formRow(title, [ input, E('span', {}, [ unit ]) ], about, 'th-set-' + id) };
+}
+
+// A card that opens and closes, like the ones on the Overview page.
+function makePanel(title, cls, children) {
+  return E('details', { class: 'cbi-section th-panel ' + cls }, [
+    E('summary', {}, [ E('h3', {}, [ title ]) ])
+  ].concat(children));
 }
 
 // ── View ──────────────────────────────────────────────────────────────────
 return view.extend({
-  _chart: null,
-  _uptimeChart: null,
-  _tip: null,
-  _series: [],
-  _labels: [],    // kept in sync with chart labels; used by legend click handler
-  _statusEls: null,
-  _flushBusy: false,
-  _pollFn: null,  // the poll callback itself — poll.remove() matches on it
+  _root: null,
+  _data: null,      // the last full payload
+  _gotData: 0,      // when it, or the last live one, arrived
+  _win: null,       // the stretch of time all three charts show
+  _longWin: null,   // the same for the long-term view, which counts in days
+  _long: null,      // the daily summary while the long-term view is open
+  _chart: null, _sysChart: null, _uptimeChart: null,
+  _series: [], _sysSeries: [], _labels: [],
+  _cards: null,     // { temps, fans, sys }, see makeCard()
+  _fanTop: [],      // { rpm, ts }: the highest on record of each fan
+  _fanSeen: [],     // the highest known, which its bar is measured by
+  _manual: null,    // { percent, until } while a manual speed is in force
+  _legend: null, _sysLegend: null,
+  _ranges: [],
+  _statusEls: null, _ageEl: null, _bannerEl: null, _fanEls: null,
+  _notice: null,    // how the last action went, see showBanner()
+  _warnings: [],    // what is wrong with the data, see checkSchema()
+  _flushBusy: false, _fanBusy: false,
+  _pollFn: null,    // the poll callback itself — poll.remove() matches on it
+  _wakeFn: null,    // the visibilitychange listener
+  _themeObs: null, _sizeObs: null, _schemeMq: null, _schemeFn: null, _timers: [],
   _initRaf: null,
   _destroyed: false,
-  _bannerEl: null,
-  _sysChart: null,
-  _sysEls: null,
-  _fanEls: null,
-  _fanBusy: false,
 
   fetchFull() {
     return request.get(CGI_URL, { timeout: 15000 })
@@ -1515,9 +1410,8 @@ return view.extend({
   // ubus first: luci.temp-status.flush / .reset are rpcd write methods, so
   // they run behind LuCI's session — the only authenticated path this package
   // has. The CGI equivalents are unauthenticated by construction and are
-  // gated off automatically wherever these methods exist (see the CGI's
-  // cgi_write=auto logic), so the fallback below only ever fires on routers
-  // with no ucode, i.e. OpenWrt 21.02.
+  // gated off automatically wherever either ubus object answers (see the
+  // CGI's cgi_write=auto logic). mutate() below has the order they are tried.
   callFlush: rpc.declare({
     object: 'luci.temp-status',
     method: 'flush',
@@ -1637,19 +1531,24 @@ return view.extend({
     params: [ 'scope' ], expect: { '': {} }
   }),
 
+  // Merges a backup the page has uploaded. Downloading one needs no method:
+  // LuCI runs the helper itself and streams its output, see doBackup().
+  callRestoreBackup: rpc.declare({
+    object: 'luci.temp-status', method: 'restoreBackup', expect: { '': {} }
+  }),
+  callRestoreBackupCompat: rpc.declare({
+    object: 'luci.temp-history', method: 'restoreBackup', expect: { '': {} }
+  }),
+
   _useCompat:   false,
   _useCgiWrite: false,
 
-  // Only an actual rejection — object not registered — switches to the CGI,
-  // and it is remembered for the page session so a 21.02 router is not
-  // retrying a doomed ubus call on every click. A method that answers with
-  // {status:"error"} answered fine; that is a result, not a missing backend.
-  // No custom request header here on purpose. uhttpd only forwards a fixed
-  // allowlist of headers to CGI scripts, so a custom header never
-  // reached the script and the server-side check could never pass. The CGI
-  // now authenticates the LuCI session from the cookie instead — which the
-  // browser sends automatically on a same-origin request, and which LuCI
-  // marks SameSite=Strict so a cross-site request cannot carry it.
+  // The break-glass route, for flush and reset with rpcd dead. It carries no
+  // credentials, because there is no way to: uhttpd forwards only a fixed list
+  // of request headers to a CGI script, and LuCI's session cookie is limited
+  // to /cgi-bin/luci, so neither a custom header nor the cookie would ever
+  // reach it. The CGI checks that this is a POST from its own origin, and
+  // refuses altogether while either ubus object answers.
   cgiMutation(query, timeout) {
     return request.request(CGI_URL + '?' + query, {
       method:  'POST',
@@ -1676,8 +1575,9 @@ return view.extend({
   //   1. luci.temp-status   — ucode plugin, 22.03+, authenticated
   //   2. luci.temp-history  — rpcd shell plugin, all versions, authenticated
   //   3. the CGI            — break-glass, unauthenticated, normally refused
-  // Only an actual rejection (object not registered / access denied) moves
-  // down a tier. A method answering {status:"error"} answered fine.
+  // Only a missing object moves down a tier. A method answering
+  // {status:"error"} answered fine, and a login that may not do something may
+  // not do it by another way either.
   mutate(kind, arg, timeout) {
     const query = (kind === 'flush')    ? 'flush=1'
                 : (kind === 'resetSys') ? 'reset=sys'+encodeURIComponent(arg)
@@ -1701,6 +1601,7 @@ return view.extend({
         case 'getDevice':      return this.callGetDevice();
         case 'getEvents':      return this.callGetEvents(arg || 60);
         case 'resetHistory':   return this.callResetHistory(arg);
+        case 'restoreBackup':  return this.callRestoreBackup();
       }
     };
     const secondary = () => {
@@ -1716,6 +1617,7 @@ return view.extend({
         case 'getDevice':      return this.callGetDeviceCompat();
         case 'getEvents':      return this.callGetEventsCompat(arg || 60);
         case 'resetHistory':   return this.callResetHistoryCompat(arg);
+        case 'restoreBackup':  return this.callRestoreBackupCompat();
       }
     };
     const isFan = (kind === 'setFan' || kind === 'autoFan');
@@ -1723,15 +1625,19 @@ return view.extend({
                     kind === 'resetSetpoints');
     const isDev = (kind === 'getDevice');
     const isEvt = (kind === 'getEvents');
-    const isRst = (kind === 'resetHistory');
+    const isRst = (kind === 'resetHistory' || kind === 'restoreBackup');
     const ubusOnly = isFan || isSetp || isDev || isEvt || isRst;
 
     if (this._useCgiWrite && !ubusOnly)
       return this.cgiMutation(query, timeout);
 
+    const changes = !(isDev || isEvt || kind === 'getSetpoints');
+    const refused = { status: 'error', error: NOT_ALLOWED };
+
     const compat = ()=> {
       this._useCompat = true;
-      return secondary().catch(()=>{
+      return secondary().catch(e => {
+        if (changes && denied(e)) return refused;
         if (isSetp)
           // Not an error the page should shout about: a router with no ubus
           // backend at all simply has no setpoint support, which is the same
@@ -1746,10 +1652,9 @@ return view.extend({
           return { supported: false, reason: _('needs the ubus backend'), events: [] };
         if (isRst)
           // Unlike the read-only degradations above, silence here would be
-          // wrong: the user asked for something destructive and nothing
-          // happened. Say so.
+          // wrong: the user asked for something and nothing happened. Say so.
           return { status: 'error',
-                   error: _('the ubus backend did not answer. If the package was just upgraded, run /etc/init.d/rpcd restart on the router and sign in to LuCI again — rpcd only registers new methods when it restarts.') };
+                   error: _('the ubus backend did not answer. If the package was just upgraded, run /etc/init.d/rpcd reload on the router — rpcd only learns about new methods when it does.') };
         if (isFan)
           return { status:'error',
                    error: _('fan control needs the ubus backend — check `ubus list | grep temp`') };
@@ -1760,7 +1665,7 @@ return view.extend({
 
     if (this._useCompat)
       return compat();
-    return primary().catch(compat);
+    return primary().catch(e => (changes && denied(e)) ? refused : compat());
   },
 
   // The setpoint state rides along with the first payload rather than being
@@ -1780,118 +1685,233 @@ return view.extend({
     });
   },
 
+  // ── Cards ──────────────────────────────────────────────────────────────
+  // Sensors first, then the fans, then CPU and memory: the order they have in
+  // the charts below, and each in the colour of its line there.
+  buildCards(data) {
+    const self = this, short = shortNames(data.sensors);
+    const records = _('Forget the highest and lowest of');
+    const temps = data.sensors.map((name, i) => makeCard({
+      id: 'th-card-' + i, label: short[i], unit: '°C', rows: [ 'hi', 'lo', 'av' ],
+      // What the sensor is, where that is known. The name alone is not
+      // redundant either: the label is cut off when it does not fit.
+      title: name + (sensorHint(name) ? '\n\n' + sensorHint(name) : ''),
+      ink: 'var(--th-s' + (i % LINES.dark.length) + ')',
+      reset: { title: records + ' ' + name, run: b => self.doResetMinMax(i, b, name) },
+      over: on => self.standOut(self._chart, on ? short[i] : null)
+    }));
+    // No records to reset, and no lowest: the older readings that arrive here
+    // each stand for an hour or four and carry the highest of it.
+    const mode = !!(data.fan_state && data.fan_state.controllable);
+    const fans = (data.fans || []).map((name, k) => makeCard({
+      label: name, title: name, unit: 'rpm', rows: mode ? [ 'hi', 'av', 'md' ] : [ 'hi', 'av' ],
+      ink: 'var(--th-f' + (k % 2) + ')',
+      over: on => self.standOut(self._chart, on ? name : null)
+    }));
+    const sys = !this.hasSys(data) ? [] : SYSTEM.map((t, j) => makeCard({
+      label: t.card, title: t.card, unit: '%', rows: [ 'hi', 'lo', 'av' ],
+      ink: 'var(--th-s' + t.ink + ')',
+      reset: { title: records + ' ' + t.card, run: b => self.doResetSys(j, b, t.card) },
+      over: on => self.standOut(self._sysChart, on ? t.name : null)
+    }));
+    this._cards = { temps: temps, fans: fans, sys: sys };
+    return temps.concat(fans, sys).map(c => c.node);
+  },
+
+  hasSys(data) { return !!(data.sys_now || (data.sys_history && data.sys_history.length)); },
+
+  standOut(chart, label) { if (chart) chart.only(label); },
+
+  // Called with the 60-second live payload and with the full one. The live
+  // one has no records in it, so those are left alone rather than blanked, or
+  // they would flicker away and back every minute.
   updateCards(data) {
-    // Called with the 60s live payload AND the full one, which is exactly the
-    // cadence the live tiles want.
-    this.updateSysNow(data);
     this.updateUptimeNow(data);
-    const { sensors=[], current=[], min=[], max=[], min_ts=[], max_ts=[], avg_today=[] } = data;
-    sensors.forEach((name, i) => {
-      const card = document.getElementById('th-card-'+i);
-      if (!card) return;
-      const v = parseFloat(current[i]) || 0;
-      card.className = 'th-card' + (v>=TH.crit?' th-hot':v>=TH.warn?' th-warm':'');
+    const c = this._cards;
+    if (!c) return;
+    // First, because the card of a fan goes by what these two find.
+    if (data.history) this.updateTraces(data);
+    this.updateFanMode(data);
+    const { current=[], min=[], max=[], min_ts=[], max_ts=[], avg_today=[] } = data;
+    const have = v => v != null && !isNaN(parseFloat(v));
 
-      const valEl = card.querySelector('.th-val');
-      if (valEl) {
-        valEl.className = tempClass(v);
-        valEl.title     = toDisp(current[i]) + ' °C';
-        const num = valEl.querySelector('.th-val-num');
-        if (num) num.textContent = toInt(current[i]);
+    c.temps.forEach((card, i) => {
+      // A sensor that cannot be read reports 0.
+      const v = parseFloat(current[i]), ok = v > 0;
+      card.now(ok ? String(Math.round(v)) : '—', ok ? v.toFixed(1) + ' °C' : '',
+        ok ? (v - 20) / 80 * 100 : 0, ok && v >= TH.crit ? 'hot' : ok && v >= TH.warn ? 'warm' : '');
+      const deg = t => have(t) ? parseFloat(t).toFixed(1) + '°' : '—';
+      if (max.length) {
+        card.record('hi', deg(max[i]), fmtDT(max_ts[i]));
+        card.record('lo', deg(min[i]), fmtDT(min_ts[i]));
       }
-
-      const fill = card.querySelector('.th-bar-fill');
-      if (fill) fill.style.width = Math.min(100,Math.max(0,(v-20)/80*100))+'%';
-
-      if (min.length) {
-        const hi = card.querySelector('.th-hi');
-        if (hi) hi.innerHTML =
-          '<span class="th-arrow-hi">↑</span> <strong>'+toDisp(max[i])+'°C</strong>'+
-          '<span class="th-stat-ts">'+fmtDT(max_ts[i])+'</span>';
-        const lo = card.querySelector('.th-lo');
-        if (lo) lo.innerHTML =
-          '<span class="th-arrow-lo">↓</span> <strong>'+toDisp(min[i])+'°C</strong>'+
-          '<span class="th-stat-ts">'+fmtDT(min_ts[i])+'</span>';
-      }
-
-      const rp = card.querySelector('.th-rpm');
-      if (rp && data.fan_rpm && data.fan_rpm.length) {
-        // Fans are a separate list from sensors, so they hang off the first
-        // card rather than pretending to belong to a particular sensor.
-        rp.innerHTML = (data.fans || []).map((n, k) =>
-          '<span class="th-rpm-icon">✱</span> ' + escHtml(n) + ' <strong>' +
-          escHtml(fmtRpm(data.fan_rpm[k])) + '</strong>').join('<br>');
-      }
-
-      if (avg_today.length) {
-        const av = card.querySelector('.th-av');
-        if (av) av.innerHTML =
-          '<span class="th-arrow-avg">~</span> <span style="color:var(--th-dim)">avg today</span> <strong>'+toDisp(avg_today[i])+'°C</strong>';
-      }
+      if (avg_today.length) card.record('av', deg(avg_today[i]), _('avg today'));
     });
+
+    // Fans are a list of their own. -1 or null is a fan without a tachometer;
+    // 0 is one that has stopped, which must not read the same.
+    //
+    // The record is of one reading every 15 minutes, and a fan that is running
+    // right now may never have been running at one of those. So what it does
+    // now counts too, or the card says "highest 0" beside 5000 rpm.
+    if (data.fan_rpm) c.fans.forEach((card, k) => {
+      const n = data.fan_rpm[k] == null ? NaN : parseInt(data.fan_rpm[k], 10), ok = n >= 0;
+      const top = this._fanTop[k] || { rpm: -1, ts: 0 };
+      this._fanSeen[k] = Math.max(this._fanSeen[k] || 0, top.rpm, ok ? n : 0);
+      // A manual speed is a share of full already.
+      const share = !(n > 0) ? 0 : this._manual ? this._manual.percent : n / this._fanSeen[k] * 100;
+      card.now(ok ? String(n) : '—', ok ? fmtRpm(n) : '', share, '');
+      if (n > 0 && n > top.rpm) card.record('hi', String(n), _('now'));
+      else card.record('hi', top.rpm < 0 ? '—' : String(top.rpm),
+        top.rpm < 0 ? '' : top.rpm ? fmtDT(top.ts) : _('no run recorded'));
+    });
+
+    if (data.sys_now) c.sys.forEach((card, j) => {
+      const n = parseFloat(data.sys_now[SYSTEM[j].key]), ok = n >= 0;
+      // One decimal is noise at this size. The exact figure is in the title
+      // and in the tooltip of the chart.
+      card.now(ok ? String(Math.round(n)) : '—', ok ? fmtPct(n) : '', ok ? n : 0, '');
+    });
+    if (data.sys_max && data.sys_min) c.sys.forEach((card, j) => {
+      card.record('hi', fmtPct(data.sys_max[j]), fmtDT((data.sys_max_ts || [])[j]));
+      card.record('lo', fmtPct(data.sys_min[j]), fmtDT((data.sys_min_ts || [])[j]));
+    });
+    if (data.sys_avg_today) c.sys.forEach((card, j) =>
+      card.record('av', fmtPct(data.sys_avg_today[j]), _('avg today')));
+
+  },
+
+  // What the full payload adds to the cards: the last 24 hours, and the
+  // records of the fan, which are worked out here.
+  updateTraces(data) {
+    const c = this._cards, now = data.now || Date.now() / 1000;
+    const rows = data.history || [], times = rows.map(r => r.ts);
+    c.temps.forEach((card, i) =>
+      card.trace(times, rows.map(r => (r.t && r.t[i] > 0) ? r.t[i] : null), now, 6));
+
+    const sys = data.sys_history || [], st = sys.map(r => r.ts);
+    c.sys.forEach((card, j) => card.trace(st, sys.map(r => r[SYSTEM[j].col]), now, 15, 0));
+
+    const fan = data.fan_history || [], ft = fan.map(r => r.ts);
+    c.fans.forEach((card, k) => {
+      const v = fan.map(r => (r.r && r.r[k] != null && r.r[k] >= 0) ? r.r[k] : null);
+      let top = -1, day = 0, n = 0;
+      v.forEach((x, i) => {
+        if (x == null) return;
+        if (top < 0 || x > v[top]) top = i;
+        if (ft[i] >= now - 86400) { day += x; n++; }
+      });
+      card.record('av', n ? String(Math.round(day / n)) : '—', _('avg 24 h'));
+      card.trace(ft, v, now, 600, 0);
+      this._fanTop[k] = top < 0 ? { rpm: -1, ts: 0 } : { rpm: v[top], ts: ft[top] };
+    });
+  },
+
+  // Whose hands the fan is in. On its card too, because the panel with the
+  // controls is usually closed and a manual speed should not go unnoticed. A
+  // time of day, not minutes left: this only comes with the full payload.
+  updateFanMode(data) {
+    const st = data.fan_state;
+    if (!st || !st.controllable || !this._cards) return;
+    const ext = st.external && st.external.name;
+    this._manual = st.mode !== 'manual' ? null
+      : { percent: st.percent || 0, until: Date.now() + (st.remaining || 0) * 1000 };
+    this._cards.fans.forEach(card => this._manual
+      ? card.record('md', this._manual.percent + '%', _('manual until') + ' ' + hhmm(new Date(this._manual.until)), true)
+      : card.record('md', _('auto'), ext || _('kernel')));
+  },
+
+  // How far back the charts can go: from the oldest reading, but no further
+  // than max_rows allows, up to now. "Now" is the router's clock, so a
+  // collector that has stopped leaves a visible hole at the right-hand end
+  // instead of a chart that simply looks finished.
+  setExtent(data) {
+    const all = [ data.history, data.uptime, data.sys_history, data.fan_history ]
+      .filter(r => r && r.length);
+    if (!all.length || !this._win) return;
+    const end = Math.max(data.now || 0, ...all.map(r => r[r.length-1].ts));
+    const start = Math.min(...all.map(r => r[0].ts));
+    this._win.extent(Math.max(start, end - (data.max_rows || 2880) * COLLECT_INTERVAL), end);
+  },
+
+  // { index: [from, to] } for every point the CGI found an outage in front of.
+  holes(times, gaps) {
+    const out = {};
+    (gaps || []).forEach(g => {
+      const i = indexFrom(times, g[1]);
+      if (i > 0 && i < times.length && times[i-1] <= g[0]) out[i] = g;
+    });
+    return out;
+  },
+
+  // Points older than two days stand for an hour or four, and carry the
+  // highest reading of it. The tooltip says so, or a peak would seem to have
+  // happened at a moment it did not.
+  // The same goes for several that the chart has joined.
+  pointTitle(times, now) {
+    const lasts = t => {
+      const age = (now || times[times.length-1]) - t;
+      return age <= 172800 ? 0 : age <= 604800 ? 3600 : 14400;
+    };
+    return (from, to) => {
+      const step = lasts(times[to]);
+      if (from === to && !step) return fmtDT(times[to]);
+      // Where the steps get shorter the last long one is cut off by the next.
+      const end = Math.min(step ? (Math.floor(times[to] / step) + 1) * step : times[to] + COLLECT_INTERVAL,
+                           times[to+1] || Infinity);
+      return fmtDT(times[from]) + ' – ' + hhmm(new Date(end * 1000)) + ', ' + _('highest');
+    };
+  },
+
+  // What has been hidden stays hidden, by name, when the lines are rebuilt.
+  hiddenNames(series) {
+    const hidden = {};
+    series.forEach(s => { hidden[s.label] = s.hidden; });
+    return hidden;
   },
 
   updateChart(data) {
     if (!this._chart || !data.history || !data.sensors) return;
-    const labels = data.history.map(r=>r.ts);
-    this._labels = labels;  // keep in sync so legend click handler uses fresh labels
-    const hiddenMap = {};
-    this._series.forEach(s=>{ hiddenMap[s.label]=s.hidden; });
-    this._series = data.sensors.map((name,i)=>{
-      const color = COLORS[i%COLORS.length];
-      return {
-        label:  name,
-        color:  color,
-        rgba18: h2rgba(color, 0.18),
-        rgba01: h2rgba(color, 0.01),
-        data:   data.history.map(r=>r.t&&r.t[i]>0?r.t[i]:null),
-        hidden: hiddenMap[name]||false
-      };
-    });
+    this.setExtent(data);
+    const times = data.history.map(r => r.ts), hidden = this.hiddenNames(this._series);
+    const series = shortNames(data.sensors).map((name, i) => ({
+      label: name, ink: i, hidden: hidden[name] || false,
+      data: data.history.map(r => (r.t && r.t[i] > 0) ? r.t[i] : null)
+    }));
 
-    // Fan RPM on the SAME chart, against a right-hand axis. It used to have a
-    // chart of its own below, which meant reading "the temperature rose and
-    // the fan spun up" off two plots by eye. On one plot with a shared x-axis
-    // it is a single glance — which is the entire question this page exists
-    // to answer. Dashed and unfilled so it never reads as another sensor.
+    // The fan is drawn under the temperatures, over the same stretch of time
+    // and under the same crosshair, because "it got warm and the fan spun up"
+    // is one question.
     //
-    // The fan series is indexed by timestamp, not position: fan-history.tsv
-    // and temp-history.tsv are downsampled on the same buckets but a router
-    // that gained a fan later has fewer fan rows, and lining them up by index
-    // would plot the fan against the wrong moments.
+    // Looked up by timestamp, not by position: both files are thinned out
+    // alike, but a router that was given a fan later has fewer rows for it,
+    // and lining them up by index would plot it against the wrong moments.
     const fanRows = data.fan_history || [];
     if (fanRows.length && data.fans && data.fans.length) {
       const byTs = {};
       fanRows.forEach(r => { byTs[r.ts] = r.r; });
-      data.fans.forEach((name, k) => {
-        const color = FAN_COLORS[k % FAN_COLORS.length];
-        this._series.push({
-          label:  name,
-          color:  color,
-          rgba18: h2rgba(color, 0.18),
-          rgba01: h2rgba(color, 0.01),
-          axis:   'right',
-          unit:   'rpm',
-          data:   labels.map(ts => {
-            const row = byTs[ts];
-            const v = row ? row[k] : null;
-            return (v == null || v < 0) ? null : v;
-          }),
-          hidden: hiddenMap[name]||false
-        });
-      });
+      data.fans.forEach((name, k) => series.push({
+        label: name, ink: k, fan: true, hidden: hidden[name] || false,
+        data: times.map(ts => {
+          const v = byTs[ts] ? byTs[ts][k] : null;
+          return (v == null || v < 0) ? null : v;
+        })
+      }));
     }
 
-    this._chart.update(labels, this._series);
-    this._series.forEach((_,i)=>{
-      const dot=document.getElementById('th-ldot-'+i);
-      if(dot&&this._series[i]) dot.style.background=this._series[i].color;
-      const item=document.getElementById('th-litem-'+i);
-      if(item){
-        item.className='th-legend-item'+(this._series[i].hidden?' th-hidden':'');
-        item.setAttribute('aria-pressed', this._series[i].hidden ? 'false' : 'true');
-      }
+    this._labels = times;
+    this._series = series;
+    this.fanRoom();
+    this._chart.update(times, series, {
+      win: this._win, breaks: this.holes(times, data.gaps),
+      title: this.pointTitle(times, data.now)
     });
+    if (this._legend) this._legend.paint(series);
+  },
+
+  // Taller while there is a fan under the temperatures, so they keep theirs.
+  fanRoom() {
+    if (this._plot) this._plot.classList.toggle('th-with-fan', this._series.some(s => s.fan && !s.hidden));
   },
 
   // Live uptime, straight from /proc/uptime in the payload rather than derived
@@ -1906,13 +1926,40 @@ return view.extend({
     // Absent on an older CGI still being served from a browser cache mid-
     // upgrade. Say nothing rather than printing "0m" for a router that has
     // been up for a fortnight.
-    el.textContent = (u == null || u === '' || !(Number(u) >= 0))
-      ? '' : '  ·  ' + _('up') + ' ' + fmtUptimeLong(u);
+    el.textContent = (u == null || u === '' || !(Number(u) >= 0)) ? '' : fmtUptimeLong(u);
   },
 
+  // Uptime is a sawtooth: it climbs until the router restarts and starts
+  // again from nothing. The payload has one point an hour or four for the
+  // older part, and the exact moment of every restart, which is enough to
+  // draw it as it was rather than as a slope between two points.
   updateUptime(data) {
     if (!this._uptimeChart || !data.uptime) return;
-    this._uptimeChart.update(data.uptime);
+    this.setExtent(data);
+    const boots = data.reboots || [], gaps = data.gaps || [];
+    const times = [], up = [], breaks = {};
+    let b = 0, t0 = 0, u0 = 0;                  // t0, u0: the last thing known
+    const put = (t, u) => { times.push(t); up.push(u); t0 = t; u0 = u; };
+
+    data.uptime.forEach(p => {
+      for (; b < boots.length && boots[b] <= p.ts; b++) {
+        const boot = boots[b];
+        if (times.length && boot > t0) {
+          // Up to the restart. Unless recording had already stopped: when it
+          // went down is then unknown, so the line ends where the data does.
+          const gap = gaps.find(g => g[0] >= t0 && g[0] < boot && g[1] >= boot);
+          const end = gap ? gap[0] : boot;
+          if (end > t0) put(end, u0 + end - t0);
+          if (gap) breaks[times.length] = [ gap[0], boot ];
+        }
+        if (!breaks[times.length]) breaks[times.length] = true;
+        put(boot, 0);
+      }
+      put(p.ts, p.u);
+    });
+
+    this._uptimeChart.update(times, [ { label: _('Uptime'), ink: 0, data: up } ],
+      { win: this._win, breaks: breaks, marks: boots });
   },
 
   // Thresholds ride along with the full payload rather than needing their own
@@ -1926,10 +1973,21 @@ return view.extend({
     return changed;
   },
 
+  // Two kinds of message share this place. What is wrong with the data is
+  // worked out again with every refresh. How an action went is said once and
+  // stays for a minute, because the refresh that follows an action used to
+  // wipe it off again after two seconds.
   showBanner(text) {
+    this._notice = text ? { text: text, until: Date.now() + 60000 } : null;
+    this.paintBanner();
+  },
+
+  paintBanner() {
     if (!this._bannerEl) return;
+    const said = this._notice && Date.now() < this._notice.until ? [ this._notice.text ] : [];
+    const text = said.concat(this._warnings).join('\n');
     this._bannerEl.textContent = text;
-    this._bannerEl.style.display = text ? 'block' : 'none';
+    this._bannerEl.style.display = text ? '' : 'none';
   },
 
   // Every problem worth reporting, gathered in one place and shown
@@ -1973,7 +2031,8 @@ return view.extend({
     else if (data.schema === 'mismatch')
       msgs.push(_('The sensor layout in temp-sensors.conf no longer matches the columns recorded in temp-history.tsv. Historical rows are being read with the current layout and may be wrong. The next flush will move the old file aside and start a fresh series.'));
 
-    this.showBanner(msgs.join('\n'));
+    this._warnings = msgs;
+    this.paintBanner();
   },
 
   // Seconds since the newest recorded sample, by the ROUTER's clock, or null
@@ -2012,7 +2071,9 @@ return view.extend({
       const pct = manual ? (st.percent||0)
                          : (st.fans && st.fans[0] && st.fans[0].percent != null ? st.fans[0].percent : 0);
       els.slider.value = String(pct);
-      els.pct.textContent = pct + '%';
+      // Not pct: below the floor the slider has stopped at it, and what stands
+      // here is what the button sets.
+      els.pct.textContent = els.slider.value + '%';
     }
     // A driver with no pwmN_enable (the mainline pwm-fan) cannot be taken out
     // of the thermal governor's hands at all — a manual speed is written
@@ -2068,78 +2129,174 @@ return view.extend({
   // counting cache. The last two are deliberately both present — on Linux
   // neither is the honest answer alone. A kernel with spare RAM fills it with
   // cache, so the cached figure sits near full on a healthy router and means
-  // nothing by itself; the uncached one is what "running out" looks like.
+  // nothing by itself; the uncached one is what "running out" looks like. The
+  // cache is the shaded part between the two.
   updateSysChart(data) {
     if (!this._sysChart) return;
-    const rows = data.sys_history || [];
-    const labels = rows.map(r => r.ts);
-    this._sysChart.update(labels, [
-      { label: _('CPU'),          color: SYS_COLORS[0], data: rows.map(r => r.c) },
-      { label: _('RAM'),          color: SYS_COLORS[1], data: rows.map(r => r.m) },
-      { label: _('RAM + cache'),  color: SYS_COLORS[2], data: rows.map(r => r.k) }
-    ]);
+    this.setExtent(data);
+    const rows = data.sys_history || [], times = rows.map(r => r.ts);
+    this.drawSys(times, SYSTEM.map(t => rows.map(r => r[t.col])), {
+      win: this._win, breaks: this.holes(times, data.gaps),
+      title: this.pointTitle(times, data.now)
+    });
   },
 
-  // The live tiles. Driven from sys_now, which rides on BOTH payloads — so
-  // this is fed by the 60-second poll as well as the 10-minute full reload,
-  // and updateCards() is where both of them land.
-  updateSysNow(data) {
-    const els = this._sysEls;
-    if (!els) return;
-    const n = data && data.sys_now;
-    els.forEach(t => {
-      const v = (n && n[t.key] != null && n[t.key] >= 0) ? parseFloat(n[t.key]) : null;
-      // One decimal is noise at card size — the sensors show whole degrees for
-      // the same reason. The exact figure stays in the title attribute and in
-      // the chart tooltip.
-      t.num.textContent = (v == null) ? '—' : String(Math.round(v));
-      t.val.title = fmtPct(n ? n[t.key] : null);
-      t.fill.style.width = (v == null ? 0 : Math.max(0, Math.min(100, v))) + '%';
+  drawSys(times, cols, view) {
+    const hidden = this.hiddenNames(this._sysSeries);
+    this._sysSeries = SYSTEM.map((t, j) => ({
+      label: t.name, ink: t.ink, data: cols[j], over: t.over, hidden: hidden[t.name] || false
+    }));
+    this._sysTimes = times;
+    this._sysChart.update(times, this._sysSeries, view);
+    if (this._sysLegend) this._sysLegend.paint(this._sysSeries);
+  },
 
-      // The records come from the full payload only — the 60-second live poll
-      // does not read the history file. So they are left alone rather than
-      // blanked when a live payload arrives, or they would flicker away and
-      // back every minute.
-      const mx = data.sys_max, mn = data.sys_min, av = data.sys_avg_today;
-      if (mx && mn) {
-        t.hi.innerHTML =
-          '<span class="th-arrow-hi">↑</span> <strong>' + escHtml(pctDisp(mx[t.idx])) + '</strong>' +
-          '<span class="th-stat-ts">' + escHtml(fmtDT((data.sys_max_ts||[])[t.idx])) + '</span>';
-        t.lo.innerHTML =
-          '<span class="th-arrow-lo">↓</span> <strong>' + escHtml(pctDisp(mn[t.idx])) + '</strong>' +
-          '<span class="th-stat-ts">' + escHtml(fmtDT((data.sys_min_ts||[])[t.idx])) + '</span>';
-      }
-      if (av) {
-        t.av.innerHTML =
-          '<span class="th-arrow-avg">~</span> ' +
-          '<span style="color:var(--th-dim)">avg today </span>' +
-          '<strong>' + escHtml(pctDisp(av[t.idx])) + '</strong>';
-      }
+  // ── The long-term view ─────────────────────────────────────────────────
+  // The 15-minute series ends after max_rows. What is kept for good is one
+  // summary per sensor and day, and this draws it: the average as the line,
+  // shaded from the day's lowest to its highest. It is what answers whether
+  // the router runs hotter than it did in spring — and on one with a fan,
+  // whether the fan has to work harder to keep it from doing so.
+  //
+  // Fetched when asked for, not with the page. It grows by a few hundred bytes
+  // a day and most visits are about today.
+  openLong(range) {
+    const note = this._longNote;
+    if (this._long) { this._longWin.last(range.secs); return Promise.resolve(); }
+    note.textContent = _('Loading…');
+    return request.get(CGI_URL + '?export=daily', { timeout: 15000 })
+      .then(r => {
+        if (r.status === 404) return '';
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.text();
+      })
+      .then(text => {
+        if (this._destroyed) return;
+        const rows = parseDaily(text);
+        const days = rows.map(r => r.day).filter((d, i, all) => all.indexOf(d) === i).sort();
+        if (days.length < 2) {
+          note.textContent = _('The long-term view needs at least two complete days. A summary of each day is added in the night after it.');
+          return;
+        }
+        this._long = { rows: rows, days: days };
+        this.paintLong();
+        this._longWin.last(range.secs);
+      })
+      .catch(e => { note.textContent = _('Could not load the daily summary:') + ' ' + reason(e); });
+  },
+
+  paintLong() {
+    const data = this._data, rows = this._long.rows, days = this._long.days;
+    // Noon, so a day's point sits in the middle of the day it stands for.
+    const times = days.map(d => {
+      const p = d.split('-');
+      return new Date(+p[0], +p[1] - 1, +p[2], 12).getTime() / 1000;
     });
+    const samples = {}, breaks = {};
+    rows.forEach(r => { samples[r.day] = Math.max(samples[r.day] || 0, r.n); });
+    times.forEach((t, i) => { if (i && t - times[i-1] > 1.5 * 86400) breaks[i] = true; });
+    const view = {
+      win: this._longWin, breaks: breaks,
+      title: (from, to) => {
+        if (from !== to) return fmtDay(times[from]) + ' – ' + fmtDay(times[to]);
+        const n = samples[days[to]];
+        return fmtDay(times[to]) + (n && n < 90 ? ', ' + n + ' ' + _('of 96 samples') : '');
+      }
+    };
+
+    // By the names in the file, which are the whole ones.
+    const hidden = this.hiddenNames(this._series), short = shortNames(data.sensors);
+    const temps = dailyColumns(rows, days, data.sensors, '');
+    const fans  = dailyColumns(rows, days, data.fans || [], 'f');
+    const named = key => {
+      const at = {};
+      rows.forEach(r => { if (r.key === key) at[r.day] = r.avg; });
+      return days.map(d => at[d] != null ? at[d] : null);
+    };
+
+    this._labels = times;
+    this._series = short.map((name, i) => ({
+      label: name, ink: i, hidden: hidden[name] || false,
+      data: temps[i].avg, lo: temps[i].lo, hi: temps[i].hi
+    })).concat((data.fans || []).map((name, k) => ({
+      label: name, ink: k, fan: true, hidden: hidden[name] || false,
+      data: fans[k].avg, lo: fans[k].lo, hi: fans[k].hi
+    })));
+    this.fanRoom();
+    this._longWin.extent(times[0] - 43200, times[times.length-1] + 43200);
+    this._chart.update(times, this._series, view);
+    if (this._sysChart) this.drawSys(times, [ named('cpu'), named('mem'), named('memc') ], view);
+    if (this._legend) this._legend.paint(this._series);
+
+    // The highest each sensor has ever been. The cards only know the last
+    // max_rows, so this is where a hot afternoon in July can still be found.
+    const note = this._longNote;
+    note.textContent = days.length + ' ' + _('days since') + ' ' + fmtDay(times[0]) + '. ' + _('Highest ever recorded:') + ' ';
+    let any = false;
+    short.forEach((name, i) => {
+      let v = null, when = '';
+      temps[i].hi.forEach((h, d) => { if (h != null && (v === null || h > v)) { v = h; when = fmtDay(times[d]); } });
+      const now = data.max ? data.max[i] : null;
+      if (now != null && (v === null || now > v)) { v = now; when = fmtDay((data.max_ts || [])[i]); }
+      if (v === null) return;
+      note.appendChild(E('span', {}, [ (any ? ', ' : '') + name + ' ' ]));
+      note.appendChild(E('strong', {}, [ toDisp(v) + '°' ]));
+      note.appendChild(E('span', {}, [ ' (' + when + ')' ]));
+      any = true;
+    });
+
+    this._ranges.forEach(r => {
+      if (!r.long) return;
+      // "1y" and "All" are the same thing until there is more than a year.
+      const over = days.length > 366;
+      if (r.key === '1y') r.secs = over ? 365 * 86400 : 0;
+      else r.btn.style.display = over ? '' : 'none';
+    });
+    this.paintLabels();
+  },
+
+  closeLong() {
+    if (!this._long) return;
+    this._long = null;
+    this._longNote.textContent = '';
+    this.updateChart(this._data);
+    this.updateSysChart(this._data);
+    this.paintLabels();
+  },
+
+  // What the two charts show in the long-term view, said in their headings.
+  paintLabels() {
+    const long = !!this._long;
+    if (this._chartAbout) this._chartAbout.textContent = long ? _('Daily average, shaded from the lowest to the highest') : '';
+    if (this._sysAbout)   this._sysAbout.textContent   = long ? _('Daily average') : '';
+    this.paintRanges();
   },
 
   applyFull(data) {
     if (!data || data.error) return;
+    this._data = data;
+    this._gotData = Date.now();
     if (this.applyThresholds(data) && this._chart)
-      this._chart.update(this._labels, this._series);
+      this._chart.redraw();
     this.updateCards(data);
-    this.updateChart(data);
     this.updateUptime(data);
-    this.updateSysChart(data);
+    // A refresh must not throw anyone out of the long-term view.
+    if (this._long) this.paintLong();
+    else { this.updateChart(data); this.updateSysChart(data); }
+    this.updateRanges(data);
     this.updateFanControl(data);
     this.updateStatus(data);
     this.checkSchema(data);
   },
 
-  // The status bar's DOM is built once in render(); this only writes text.
-  // The old version rebuilt it with innerHTML on every poll and re-attached
-  // a click listener to the freshly created button each time.
+  // The line under the title. Its elements are built once in render(); this
+  // only writes text.
   updateStatus(data) {
     const els = this._statusEls;
     if (!els) return;
-    els.rows.textContent    = (data.total_rows||0) + ' entries';
-    els.sensors.textContent = ((data.sensors||[]).length) + ' sensors';
-    els.buf.textContent     = (data.buf_rows||0) + ' rows in RAM buffer';
+    els.rows.textContent    = (data.total_rows || 0) + ' ' + _('entries');
+    els.sensors.textContent = (data.sensors || []).length + ' ' + _('sensors');
+    els.buf.textContent     = data.buf_rows ? data.buf_rows + ' ' + _('of them still in RAM') : _('all of them saved to flash');
 
     // Age of the newest recorded sample, from the ROUTER's clock — comparing
     // against the browser's would report a stalled collector on any desktop
@@ -2147,92 +2304,73 @@ return view.extend({
     const el = this._ageEl;
     if (el) {
       const age = this.sampleAge(data);
-      if (age === null) {
-        // No timestamps in this payload at all: say nothing rather than
-        // guessing. An empty history is not a stopped collector.
-        el.textContent = '';
-        el.className   = 'th-age';
-      } else {
-        el.textContent = ' · ' + _('last sample') + ' ' + fmtAge(age) + ' ' + _('ago');
-        el.className   = 'th-age' + (age > STALE_AFTER ? ' th-age-stale' : '');
-      }
+      // No timestamps in this payload at all: say nothing rather than
+      // guessing. An empty history is not a stopped collector.
+      el.textContent = age === null ? '' : _('Last sample') + ' ' + (age < 60 ? _('just now') : fmtAge(age) + ' ' + _('ago')) + '. ';
+      el.className   = 'th-age' + (age !== null && age > STALE_AFTER ? ' th-age-stale' : '');
     }
   },
 
   doFlush() {
-    if(this._flushBusy) return;
+    if (this._flushBusy) return;
     const btn = this._statusEls && this._statusEls.flushBtn;
-    this._flushBusy=true;
-    if(btn){ btn.textContent='Flushing…'; btn.style.opacity='0.5'; btn.disabled=true; }
+    const say = (text, busy) => { if (btn) { btn.textContent = text; btn.disabled = !!busy; } };
+    this._flushBusy = true;
+    say(_('Flushing…'), true);
     this.mutate('flush', null, 10000)
-      .then(d=>{
-        if(btn){
-          btn.textContent = (d && d.status==='busy')  ? 'Flush already running'
-                          : (d && d.status==='error') ? 'Flush failed'
-                          : 'Flushed ✓ ('+((d&&d.flushed_temp)||0)+' rows)';
-          btn.style.opacity='1';
-        }
+      .then(d => {
+        const st = d && d.status, n = (d && d.flushed_temp) || 0;
+        say(st === 'busy'  ? _('Flush already running')
+          : st === 'error' ? _('Flush failed')
+          : st === 'clock' ? _('Flush postponed')
+          : _('Flushed') + ' ✓ (' + n + ' ' + (n === 1 ? _('row') : _('rows')) + ')', true);
         if (d && d.rotated)
           this.showBanner(_('Sensor layout changed — the previous history was kept as') +
                           ' ' + d.rotated + ' ' + _('and a fresh series was started.'));
         // "Flush failed" on its own tells you nothing. Put the actual reason
         // where it can be read.
-        if (d && d.status === 'error')
+        if (st === 'error')
           this.showBanner(_('Flush failed:') + ' ' + (d.error || _('unknown error')));
-        setTimeout(()=>{
-          this._flushBusy=false;
-          if(btn){ btn.disabled=false; btn.textContent='Flush to Flash ⬇'; }
-          if(this._destroyed) return;
-          this.fetchFull().then(fresh=>{
-            if(this._destroyed) return;
-            this.applyFull(fresh);
-          }).catch(()=>{});
+        if (st === 'clock')
+          this.showBanner(_('Flush postponed: the router clock has not been set since it started, so the readings would be saved under the wrong date. They stay in RAM until it has been.'));
+        setTimeout(() => {
+          this._flushBusy = false;
+          say(_('Flush to Flash'));
+          this.refresh();
         }, 2000);
       })
-      .catch(e=>{
-        if(btn){ btn.textContent='Flush failed'; btn.style.opacity='1'; btn.disabled=false; }
-        this.showBanner(_('Flush failed:') + ' ' + ((e && e.message) ? e.message : e));
-        this._flushBusy=false;
+      .catch(e => {
+        say(_('Flush failed'));
+        this.showBanner(_('Flush failed:') + ' ' + reason(e));
+        this._flushBusy = false;
       });
   },
 
-  doResetMinMax(sensorIdx, btnEl, sensorName) {
-    // Destructive and not undoable from the UI — the cutoff lands in
-    // /root/website/temp-reset.conf and the old records stop being reported.
-    if (!window.confirm(_('Clear the all-time min/max records for this sensor?') + '\n\n' + sensorName)) return;
-    if(btnEl){ btnEl.textContent='…'; btnEl.style.opacity='0.5'; btnEl.disabled=true; }
-    this.mutate('reset', sensorIdx, 8000)
-      .then(d=>{
-        if (d && d.status === 'error')
-          this.showBanner(_('Could not reset min/max:') + ' ' + (d.error || _('unknown error')));
-        if(btnEl){ btnEl.textContent='↺'; btnEl.style.opacity='1'; btnEl.disabled=false; }
-        if(this._destroyed) return;
-        return this.fetchFull().then(fresh=>{
-          if(this._destroyed) return;
-          this.applyFull(fresh);
-        });
-      })
-      .catch(()=>{ if(btnEl){ btnEl.textContent='↺'; btnEl.style.opacity='1'; btnEl.disabled=false; } });
+  // Everything again, for after something has been changed.
+  refresh() {
+    if (this._destroyed) return Promise.resolve();
+    return this.fetchFull().then(f => { if (!this._destroyed) this.applyFull(f); }).catch(() => {});
   },
 
-  // Same shape as doResetMinMax, against the system series cutoff file.
-  doResetSys(col, btnEl, label) {
-    if (!window.confirm(_('Clear the all-time min/max records for this?') + '\n\n' + label)) return;
-    if(btnEl){ btnEl.textContent='…'; btnEl.style.opacity='0.5'; btnEl.disabled=true; }
-    this.mutate('resetSys', col, 8000)
-      .then(d=>{
+  // Not undoable from the page — the cutoff lands in /root/website/ and the
+  // old records stop being reported — so it is asked first.
+  forget(kind, which, btn, name) {
+    if (!window.confirm(_('Clear the highest and lowest reading of') + ' ' + name + '?\n\n' +
+        _('The card starts looking for new ones from now on. The charts and the long-term view keep theirs.'))) return;
+    btn.disabled = true;
+    this.mutate(kind, which, 8000)
+      .then(d => {
         if (d && d.status === 'error')
           this.showBanner(_('Could not reset min/max:') + ' ' + (d.error || _('unknown error')));
-        if(btnEl){ btnEl.textContent='↺'; btnEl.style.opacity='1'; btnEl.disabled=false; }
-        if(this._destroyed) return;
-        return this.fetchFull().then(fresh=>{
-          if(this._destroyed) return;
-          this.applyFull(fresh);
-        });
+        return this.refresh();
       })
-      .catch(()=>{ if(btnEl){ btnEl.textContent='↺'; btnEl.style.opacity='1'; btnEl.disabled=false; } });
+      .catch(() => {})
+      .then(() => { btn.disabled = false; });
   },
+  doResetMinMax(i, btn, name) { this.forget('reset', i, btn, name); },
+  doResetSys(j, btn, name)    { this.forget('resetSys', j, btn, name); },
 
+  // ── Settings ───────────────────────────────────────────────────────────
   // Thresholds and retention live in uci (temp_history.main) so the shell
   // scripts, the ucode backend and this page all read one source of truth.
   // Written through LuCI's uci module, which means the write goes through the
@@ -2241,12 +2379,17 @@ return view.extend({
   // a preference, and it should take a deliberate SSH visit to change.
   buildSettings(data) {
     const self = this;
-    const mk = mkField;
-
-    const fWarn = mk('warn', _('Warn °C'),   TH.warn, 1, 200,  _('Amber above this temperature'));
-    const fCrit = mk('crit', _('Crit °C'),   TH.crit, 1, 200,  _('Red above this temperature'));
-    const fRows = mk('rows', _('History rows'), data && data.max_rows ? data.max_rows : 2880,
-                     10, 100000, _('Rows kept in temp-history.tsv. 2880 = 30 days at 15-minute intervals.'));
+    const fWarn = mkField('warn', _('Warning'),  '°C', TH.warn, 1, 200,
+      _('Amber from this temperature on, and an event when a sensor crosses it.'));
+    const fCrit = mkField('crit', _('Critical'), '°C', TH.crit, 1, 200,
+      _('Red from this temperature on, and an event when a sensor crosses it.'));
+    // 90 days at most. Every row is read on every full refresh, and a year of
+    // them takes the router nine times as long. Going further back is what the
+    // long-term view is for. A larger number set over SSH is left alone.
+    const rows = data && data.max_rows ? data.max_rows : 2880;
+    const maxRows = Math.max(8640, rows);
+    const fRows = mkField('rows', _('History'), _('rows'), rows, 10, maxRows,
+      _('How far back the 15-minute history goes. 96 rows are a day, so 2880 is 30 days. One summary a day is kept for good either way.'));
 
     // The manual-speed floor. Only offered where there is a fan to apply
     // it to — on passively cooled hardware it would be a setting for nothing.
@@ -2258,24 +2401,26 @@ return view.extend({
     const fanSt   = data && data.fan_state;
     const showFan = !!(fanSt && fanSt.controllable && fanSt.control_enabled);
     const fFanMin = showFan
-      ? mk('fanmin', _('Fan min %'), fanSt.min_percent != null ? fanSt.min_percent : 25,
-           0, 100, _('Asking for less than this gets this instead, so the page cannot stall the fan. Lower it only as far as your fan will still start from a standstill. 0 removes the floor entirely.'))
+      ? mkField('fanmin', _('Slowest fan speed'), '%', fanSt.min_percent != null ? fanSt.min_percent : 25, 0, 100,
+          _('Asking for less than this gets this instead, so the page cannot stall the fan. Lower it only as far as your fan will still start from a standstill. 0 removes the floor entirely.'))
       : null;
 
-    const msg  = E('span', { class:'th-settings-msg' }, '');
-    const save = E('button', { type:'button', class:'th-save' }, _('Save'));
-
-    save.addEventListener('click', ()=>{
+    const msg = E('span', { class: 'th-msg' });
+    const save = button(_('Save'), DO, () => {
       const w = parseInt(fWarn.input.value, 10);
       const c = parseInt(fCrit.input.value, 10);
       const r = parseInt(fRows.input.value, 10);
 
       if (!(w > 0) || !(c > 0) || !(r >= 10)) {
-        msg.textContent = _('Enter positive numbers (history rows ≥ 10).');
+        msg.textContent = _('Enter positive numbers, and at least 10 history rows.');
+        return;
+      }
+      if (r > maxRows) {
+        msg.textContent = _('History rows can be at most') + ' ' + maxRows + '.';
         return;
       }
       if (c <= w) {
-        msg.textContent = _('Crit must be higher than Warn.');
+        msg.textContent = _('Critical must be higher than Warning.');
         return;
       }
 
@@ -2283,7 +2428,7 @@ return view.extend({
       if (fFanMin) {
         fm = parseInt(fFanMin.input.value, 10);
         if (!(fm >= 0 && fm <= 100)) {
-          msg.textContent = _('Fan min % must be between 0 and 100.');
+          msg.textContent = _('The slowest fan speed must be between 0 and 100 %.');
           return;
         }
       }
@@ -2291,55 +2436,139 @@ return view.extend({
       save.disabled = true;
       msg.textContent = _('Saving…');
 
-      uci.load('temp_history').then(()=>{
+      uci.load('temp_history').then(() => {
         uci.set('temp_history', 'main', 'warn_temp', String(w));
         uci.set('temp_history', 'main', 'crit_temp', String(c));
         uci.set('temp_history', 'main', 'max_rows',  String(r));
         if (fm !== null)
           uci.set('temp_history', 'main', 'fan_min_percent', String(fm));
         return uci.save();
-      }).then(()=>{
-        return uci.apply();
-      }).then(()=>{
+      }).then(() => uci.apply()).then(() => {
         save.disabled = false;
         msg.textContent = _('Saved.');
         // Repaint immediately rather than waiting for the next full poll.
         TH.warn = w; TH.crit = c;
-        if (self._chart) self._chart.update(self._labels, self._series);
-        return self.fetchFull().then(fresh=>{ if(!self._destroyed) self.applyFull(fresh); });
-      }).catch(e=>{
+        if (self._chart) self._chart.redraw();
+        return self.refresh();
+      }).catch(e => {
         save.disabled = false;
-        msg.textContent = _('Save failed:') + ' ' + (e && e.message ? e.message : e);
+        msg.textContent = _('Save failed:') + ' ' + reason(e);
       });
     });
 
-    // Version line. Two versions, not one: PKG_VERSION is baked into THIS
-    // file, so it is whatever the browser actually loaded, while data.version
-    // comes from the CGI on the router. They differ exactly when a cached copy
-    // of the page is being served after an upgrade — which has cost real time
-    // in this project, and which no amount of "did you hard-reload?" reliably
+    // Two versions, not one: PKG_VERSION is baked into THIS file, so it is
+    // whatever the browser actually loaded, while data.version comes from the
+    // CGI on the router. They differ exactly when a cached copy of the page is
+    // being served after an upgrade — which has cost real time in this
+    // project, and which no amount of "did you hard-reload?" reliably
     // establishes.
     const routerVer = data && data.version ? data.version : null;
     const stale = !!(routerVer && PKG_VERSION !== 'dev' && routerVer !== PKG_VERSION);
-    const verNode = E('div', { class:'th-version' }, [
-      E('span', {}, 'luci-app-temp-history ' + PKG_VERSION),
-      stale
-        ? E('strong', { class:'th-version-stale' },
-            '  ' + _('router has') + ' ' + routerVer + ' — ' + _('reload this page (Ctrl-Shift-R)'))
-        : null
-    ].filter(c => c != null));
 
-    return E('details', { class:'th-settings' }, [
-      E('summary', {}, _('Settings')),
-      E('div', { class:'th-settings-body' }, kids([
-        fWarn.node, fCrit.node, fRows.node,
-        fFanMin ? fFanMin.node : null,
-        save, msg,
-        this.buildSetpoints(data),   // null on anything but GL.iNet firmware
-        this.buildResetHistory(data),
-        verNode
+    return makePanel(_('Settings'), 'th-settings', kids([
+      fWarn.node, fCrit.node, fRows.node, fFanMin ? fFanMin.node : null,
+      formRow('', [ save, msg ]),
+      this.buildSetpoints(data),   // null on anything but GL.iNet firmware
+      this.buildBackup(data),
+      this.buildResetHistory(data),
+      E('div', { class: 'th-version th-msg' }, kids([
+        E('span', {}, [ 'luci-app-temp-history ' + PKG_VERSION ]),
+        stale ? E('strong', { class: 'th-version-stale' },
+          [ '  ' + _('router has') + ' ' + routerVer + ' — ' + _('reload this page (Ctrl-Shift-R)') ]) : null
       ]))
+    ]));
+  },
+
+  // ── Backup, restore and export ─────────────────────────────────────────
+  // A reboot flushes and a firmware upgrade keeps the files. What is left is a
+  // factory reset, and moving to another router.
+  //
+  // Downloaded through LuCI's own command runner and uploaded through its own
+  // upload dialog, both behind the session and both limited by the ACL to
+  // exactly this helper and exactly this one file.
+  buildBackup(data) {
+    const self = this;
+    const msg = E('div', { class: 'cbi-value-description' }, [
+      _('One file with everything recorded here, the sensor names and the settings above. Restoring adds to what is already there and removes nothing.') ]);
+
+    // Raw series for a spreadsheet. Plain links, not a fetch-and-blob: the
+    // browser streams them straight from the CGI.
+    const links = [
+      [ 'temp',   _('Temperatures'),   'temp-history.tsv' ],
+      (data.fans && data.fans.length) ? [ 'fan', _('Fan'), 'fan-history.tsv' ] : null,
+      [ 'sys',    _('CPU and memory'), 'sys-history.tsv' ],
+      [ 'uptime', _('Uptime'),         'uptime-history.tsv' ],
+      [ 'daily',  _('Daily summary'),  'temp-daily.tsv' ]
+    ].filter(l => l).map(l => E('a', {
+      class: 'btn cbi-button th-export', href: CGI_URL + '?export=' + l[0], download: l[2]
+    }, [ l[1] ]));
+
+    return E('div', { class: 'th-backup-box' }, [
+      E('h4', {}, _('Backup and export')),
+      formRow(_('Backup'), [
+        button(_('Download backup'), '', b => self.doBackup(data, msg, b)),
+        button(_('Restore a backup…'), '', b => self.doRestore(msg, b))
+      ], msg),
+      formRow(_('Export'), links, _('Plain tables for a spreadsheet, tab-separated.'))
     ]);
+  },
+
+  doBackup(data, msg, btn) {
+    btn.disabled = true;
+    msg.textContent = _('Collecting…');
+    return fs.exec_direct('/usr/libexec/temp-history/backup.sh', [ 'create' ], 'blob')
+      .then(blob => {
+        if (!blob || !(blob.size > 100)) throw new Error(_('the router sent an empty file'));
+        // Named after the router, for anyone with more than one of them.
+        const model = String((data.device && data.device.model) || '')
+          .replace(/^GL\.iNet /, '').replace(/[^A-Za-z0-9-]+/g, '-').replace(/^-|-$/g, '');
+        const d = new Date(), two = n => String(n).padStart(2, '0');
+        const name = [ 'temp-history', model, d.getFullYear() + '-' + two(d.getMonth()+1) + '-' + two(d.getDate()) ]
+          .filter(p => p).join('_') + '.tar.gz';
+        const url = URL.createObjectURL(blob);
+        const a = E('a', { href: url, download: name, style: 'display:none' });
+        this._root.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+        msg.textContent = _('Saved as') + ' ' + name + '.';
+      })
+      .catch(e => {
+        const why = reason(e);
+        msg.textContent = _('Backup failed:') + ' ' + why + (why === NOT_ALLOWED ? '' : ' — ' +
+          _('over SSH: sh /usr/libexec/temp-history/setup.sh backup /tmp/temp-history.tar.gz'));
+      })
+      .then(() => { btn.disabled = false; });
+  },
+
+  doRestore(msg, btn) {
+    btn.disabled = true;
+    return ui.uploadFile('/tmp/temp-history-restore.tar.gz')
+      .then(() => {
+        msg.textContent = _('Restoring…');
+        return this.mutate('restoreBackup', null, 60000);
+      })
+      .then(r => {
+        if (!r || r.status !== 'ok') {
+          msg.textContent = _('Restore failed:') + ' ' + ((r && r.error) || _('unknown error'));
+          return;
+        }
+        msg.textContent = _('Restored from the backup of') + ' ' + fmtDay(r.created) + ': ' +
+          (r.rows || 0) + ' ' + _('readings') + ', ' + (r.days || 0) + ' ' + _('days of summaries') + ', ' +
+          (r.events || 0) + ' ' + _('events') + '.' +
+          (r.sensors < r.sensors_in_backup
+            ? ' ' + r.sensors + ' ' + _('of') + ' ' + r.sensors_in_backup + ' ' + _('sensors in it exist on this router.') : '') +
+          ' ' + _('Reloading the page…');
+        // The sensor names, their order and the settings may all be different
+        // now, and the page is built around them.
+        setTimeout(() => { if (!this._destroyed) window.location.reload(); }, 4000);
+      })
+      .catch(e => {
+        // Closing the upload dialog ends up here as well, and needs no comment.
+        const m = reason(e);
+        if (!/cancel/i.test(m)) msg.textContent = _('Restore failed:') + ' ' + m;
+      })
+      .then(() => { btn.disabled = false; });
   },
 
   // ── Starting a fresh series ────────────────────────────────────────────
@@ -2359,35 +2588,24 @@ return view.extend({
   // the old files went.
   buildResetHistory(data) {
     const self = this;
-    const msg  = E('div', { class:'th-fan-note' }, '');
+    const msg = E('div', { class: 'cbi-value-description' }, [
+      _('Nothing is deleted. Each file is renamed to .old beside itself, and the daily summary is the only part that rebuilds.') ]);
 
-    const mkBtn = (label, cls, handler) => {
-      const b = E('button', { type:'button', class:cls }, label);
-      b.addEventListener('click', handler);
-      return b;
-    };
-
-    const daily = mkBtn(_('Rebuild daily summary'), 'th-range-btn',
-      () => self.doResetHistory('daily', msg, null));
-
-    const all = mkBtn(_('Wipe all history'), 'th-save th-danger', () => {
-      const rows = (data && data.total_rows) || 0;
-      self.doResetHistory('all', msg,
-        _('Set every series aside and start again?') + '\n\n' +
-        _('This covers temperatures, fan, CPU/memory, uptime and the daily summary') +
-        ' — ' + rows + ' ' + _('recorded rows') + '.\n\n' +
-        _('Nothing is deleted: each file is renamed to .old beside itself, and the daily summary is the only part that rebuilds.'));
-    });
-
-    return E('div', { class:'th-reset-box' }, [
-      E('div', { class:'th-reset-label' }, _('Start a fresh series')),
-      daily, all, msg
+    return E('div', { class: 'th-reset-box' }, [
+      E('h4', {}, _('Start a fresh series')),
+      formRow('', [
+        button(_('Rebuild daily summary'), '', () => self.doResetHistory('daily', msg, null)),
+        button(_('Wipe all history'), DANGER, () => self.doResetHistory('all', msg,
+          _('Set every series aside and start again?') + '\n\n' +
+          _('This covers temperatures, fan, CPU/memory, uptime, the daily summary and the event log') +
+          ' — ' + ((data && data.total_rows) || 0) + ' ' + _('recorded rows') + '.\n\n' +
+          _('Nothing is deleted: each file is renamed to .old beside itself, and the daily summary is the only part that rebuilds.')))
+      ], msg)
     ]);
   },
 
   doResetHistory(scope, msg, confirmText) {
     if (confirmText && !window.confirm(confirmText)) return Promise.resolve();
-    const self = this;
     msg.textContent = _('Working…');
     return this.mutate('resetHistory', scope, 15000)
       .then(r => {
@@ -2402,13 +2620,10 @@ return view.extend({
         msg.textContent = (r.rotated_files || 0) + ' ' + _('file(s) set aside') +
           ', ' + (r.rotated_rows || 0) + ' ' + _('rows') +
           (files.length ? ' — ' + files.join(', ') : '');
-        if (self._destroyed) return;
-        return self.fetchFull().then(fresh => {
-          if (!self._destroyed) self.applyFull(fresh);
-        }).catch(() => {});
+        return this.refresh();
       })
       .catch(e => {
-        msg.textContent = _('Failed:') + ' ' + ((e && e.message) ? e.message : e);
+        msg.textContent = _('Failed:') + ' ' + reason(e);
       });
   },
 
@@ -2417,10 +2632,10 @@ return view.extend({
   // every other router the section does not exist rather than existing greyed
   // out — the same rule the fan control follows on passively cooled hardware.
   //
-  // These are NOT the warn/crit fields above. Those two colour this page and
-  // nothing else. These change what the gl_fan daemon regulates against, by
-  // rewriting its config and the library it sources, and they persist until
-  // changed back or until a firmware upgrade replaces the files.
+  // These are NOT the warning and critical fields above. Those two colour this
+  // page and nothing else. These change what the gl_fan daemon regulates
+  // against, by rewriting its config and the library it sources, and they
+  // persist until changed back or until a firmware upgrade replaces the files.
   //
   // Minimum and Maximum are the only editable values, per the shell script
   // this was ported from. Fan-On and Warning are shown read-only and carried
@@ -2433,33 +2648,24 @@ return view.extend({
     const self  = this;
     const limit = (typeof sp.limit === 'number') ? sp.limit : 120;
 
-    const fMin = mkField('spmin', _('Minimum °C'), sp.min, 0, limit,
+    const fMin = mkField('spmin', _('Minimum'), '°C', sp.min, 0, limit,
       _('The temperature at which the fan starts, at its lowest duty. Raising it keeps the fan off longer.'));
-    const fMax = mkField('spmax', _('Maximum °C'), sp.max, 0, limit,
+    const fMax = mkField('spmax', _('Maximum'), '°C', sp.max, 0, limit,
       _('The top of the range the controller will accept. Stock firmware caps this at 90 °C.'));
 
-    const ro  = E('div', { class:'th-setp-ro' }, '');
-    const msg = E('span', { class:'th-settings-msg' }, '');
-    const note = E('div', { class:'th-setp-note' }, '');
+    const ro   = E('div', { class: 'th-setp-ro' });
+    const msg  = E('span', { class: 'th-msg' });
+    const note = E('div', { class: 'cbi-value-description th-lines th-setp-note' });
 
     // Only offered where GL's admin bundles actually exist. On a community
     // build running on GL hardware the system half still works and this half
     // would be a switch for nothing.
     const uiCheck = sp.ui_available
-      ? E('input', { type:'checkbox', id:'th-set-spui' })
+      ? E('input', { type: 'checkbox', id: 'th-set-spui' })
       : null;
     if (uiCheck) uiCheck.checked = !!sp.ui_patch;
-    const uiLabel = uiCheck
-      ? E('label', { class:'th-setp-check', for:'th-set-spui' }, [
-          uiCheck, E('span', {}, _('Also widen the range in GL’s own admin UI'))
-        ])
-      : null;
 
-    const apply = E('button', { type:'button', class:'th-save' }, _('Apply setpoints'));
-    const reset = E('button', { type:'button', class:'th-save th-setp-danger' },
-                    _('Restore factory defaults'));
-
-    const paint = (s)=>{
+    const paintAll = s => {
       sp = s;
       fMin.input.value = String(s.min);
       fMax.input.value = String(s.max);
@@ -2469,11 +2675,10 @@ return view.extend({
       // the init script passes only Fan-On, so Warning is a stored number the
       // running fan never sees. Saying "carried through unchanged" about both
       // was true about what this page does and misleading about what it means.
-      const dead = ' <em>' + _('(not passed to the daemon)') + '</em>';
-      ro.innerHTML = _('Fan-On') + ' <strong>' + escHtml(String(s.fan_on)) + ' °C</strong> · ' +
-                     _('Warning') + ' <strong>' + escHtml(String(s.warn)) + ' °C</strong>' +
-                     (s.warn_live === 0 ? dead : '') + ' · ' +
-                     _('carried through unchanged');
+      ro.textContent = '';
+      [ _('Fan-On') + ' ', E('strong', {}, [ s.fan_on + ' °C' ]), ', ' + _('Warning') + ' ',
+        E('strong', {}, [ s.warn + ' °C' ]), s.warn_live === 0 ? ' ' + _('(not passed to the daemon)') : ''
+      ].forEach(p => ro.appendChild(p.nodeType ? p : document.createTextNode(p)));
 
       const lines = [];
       // The backend reads gl_fan's init script to see which UCI options it
@@ -2497,25 +2702,26 @@ return view.extend({
       lines.push(_('Restoring factory defaults also puts GL’s own admin web-UI files back, which removes any other patch applied to them.'));
       note.textContent = lines.join('\n');
     };
-    paint(sp);
-
-    const busy = (on)=>{ apply.disabled = on; reset.disabled = on; };
 
     // The backend may have taken a while (it gunzips and rewrites firmware
     // bundles, then restarts the daemon) and the ubus call can time out while
     // the work still completes. So every path — success, refusal and error —
     // ends by re-reading the real state rather than by trusting what was asked
     // for, and the message says what is actually configured now.
-    const refresh = (okText)=>{
-      return self.mutate('getSetpoints', null, 8000).then(fresh=>{
-        if (self._destroyed) return;
-        if (fresh && fresh.supported) paint(fresh);
-        if (okText) msg.textContent = okText;
-        busy(false);
-      }).catch(()=>{ busy(false); });
+    let apply = null, reset = null;
+    const busy = on => { apply.disabled = on; reset.disabled = on; };
+    const reread = okText => self.mutate('getSetpoints', null, 8000).then(fresh => {
+      if (self._destroyed) return;
+      if (fresh && fresh.supported) paintAll(fresh);
+      if (okText) msg.textContent = okText;
+      busy(false);
+    }).catch(() => { busy(false); });
+    const failed = why => {
+      msg.textContent = _('Setpoints:') + ' ' + why;
+      return reread(null);
     };
 
-    apply.addEventListener('click', ()=>{
+    apply = button(_('Apply setpoints'), DO, () => {
       const lo = parseInt(fMin.input.value, 10);
       const hi = parseInt(fMax.input.value, 10);
 
@@ -2546,15 +2752,12 @@ return view.extend({
       const pre = (want === null || want === String(sp.ui_patch ? 1 : 0))
         ? Promise.resolve()
         : uci.load('temp_history')
-             .then(()=>{ uci.set('temp_history', 'main', 'glfan_ui_patch', want); return uci.save(); })
-             .then(()=> uci.apply());
+             .then(() => { uci.set('temp_history', 'main', 'glfan_ui_patch', want); return uci.save(); })
+             .then(() => uci.apply());
 
-      pre.then(()=> self.mutate('setSetpoints', { min: lo, max: hi }, 60000))
-        .then(d=>{
-          if (d && d.status === 'error') {
-            msg.textContent = _('Setpoints:') + ' ' + (d.error || _('unknown error'));
-            return refresh(null);
-          }
+      pre.then(() => self.mutate('setSetpoints', { min: lo, max: hi }, 60000))
+        .then(d => {
+          if (d && d.status === 'error') return failed(d.error || _('unknown error'));
           // "adjusted" names the values the backend had to move to keep the
           // hierarchy intact. Silently moving someone's Fan-On target and not
           // saying so is how a fan ends up behaving differently for no visible
@@ -2564,15 +2767,12 @@ return view.extend({
             t += ' ' + _('Adjusted to fit the new range:') + ' ' + d.adjusted + '.';
           if (d && d.ui_patched)
             t += ' ' + _('Hard-reload GL’s admin page (Ctrl-Shift-R) to see it there.');
-          return refresh(t);
+          return reread(t);
         })
-        .catch(e=>{
-          msg.textContent = _('Setpoints:') + ' ' + ((e && e.message) ? e.message : e);
-          return refresh(null);
-        });
+        .catch(e => failed(reason(e)));
     });
 
-    reset.addEventListener('click', ()=>{
+    reset = button(_('Restore factory defaults'), '', () => {
       if (!window.confirm(
             _('Restore the firmware’s factory fan setpoints?') + '\n\n' +
             _('This puts back /lib/functions/gl_util.sh, the gl_fan config and GL’s admin web-UI files from the firmware image, removing any other patch applied to them.')))
@@ -2580,74 +2780,38 @@ return view.extend({
       busy(true);
       msg.textContent = _('Restoring…');
       self.mutate('resetSetpoints', null, 60000)
-        .then(d=>{
-          if (d && d.status === 'error') {
-            msg.textContent = _('Setpoints:') + ' ' + (d.error || _('unknown error'));
-            return refresh(null);
-          }
-          return refresh(_('Factory defaults restored.'));
-        })
-        .catch(e=>{
-          msg.textContent = _('Setpoints:') + ' ' + ((e && e.message) ? e.message : e);
-          return refresh(null);
-        });
+        .then(d => (d && d.status === 'error')
+          ? failed(d.error || _('unknown error')) : reread(_('Factory defaults restored.')))
+        .catch(e => failed(reason(e)));
     });
 
-    return E('div', { class:'th-setp' }, kids([
-      E('div', { class:'th-setp-head' },
-        _('Thermal setpoints') + ' — gl_fan' + (sp.model ? ' (' + sp.model + ')' : '')),
-      fMin.node, fMax.node, ro,
-      uiLabel,
-      apply, reset, msg, note
+    paintAll(sp);
+    return E('div', { class: 'th-setp' }, kids([
+      E('h4', {}, [ _('Fan setpoints of the firmware') + ' (gl_fan' + (sp.model ? ', ' + sp.model : '') + ')' ]),
+      fMin.node, fMax.node,
+      formRow(_('Carried through'), [ ro ]),
+      uiCheck ? formRow(_('GL’s own admin page'), [ uiCheck,
+        E('label', { for: 'th-set-spui' }, [ _('Widen the range of the slider there too') ]) ]) : null,
+      formRow('', [ apply, reset, msg ], note)
     ]));
   },
 
-  doSetFan(pct, mins) {
+  // ── Fan control ────────────────────────────────────────────────────────
+  // The helper may apply a floor rather than the exact value asked for, so
+  // the state is read again afterwards rather than assumed.
+  fanCall(kind, arg, btn) {
     if (this._fanBusy) return;
     this._fanBusy = true;
-    const els = this._fanEls;
-    if (els) els.apply.disabled = true;
-    this.mutate('setFan', { percent: pct, minutes: mins }, 10000)
-      .then(d=>{
-        this._fanBusy = false;
-        if (els) els.apply.disabled = false;
-        if (d && d.status === 'error') {
-          this.showBanner(_('Fan control:') + ' ' + (d.error || _('unknown error')));
-          return;
-        }
+    btn.disabled = true;
+    const fail = why => this.showBanner(_('Fan control:') + ' ' + why);
+    this.mutate(kind, arg, 10000)
+      .then(d => {
+        if (d && d.status === 'error') { fail(d.error || _('unknown error')); return; }
         this.showBanner('');
-        // The helper may have applied a floor rather than the exact value
-        // asked for, so re-read rather than assuming what was set.
-        return this.fetchFull().then(f=>{ if(!this._destroyed) this.applyFull(f); });
+        return this.refresh();
       })
-      .catch(e=>{
-        this._fanBusy = false;
-        if (els) els.apply.disabled = false;
-        this.showBanner(_('Fan control:') + ' ' + ((e && e.message) ? e.message : e));
-      });
-  },
-
-  doAutoFan() {
-    if (this._fanBusy) return;
-    this._fanBusy = true;
-    const els = this._fanEls;
-    if (els) els.auto.disabled = true;
-    this.mutate('autoFan', null, 10000)
-      .then(d=>{
-        this._fanBusy = false;
-        if (els) els.auto.disabled = false;
-        if (d && d.status === 'error') {
-          this.showBanner(_('Fan control:') + ' ' + (d.error || _('unknown error')));
-          return;
-        }
-        this.showBanner('');
-        return this.fetchFull().then(f=>{ if(!this._destroyed) this.applyFull(f); });
-      })
-      .catch(e=>{
-        this._fanBusy = false;
-        if (els) els.auto.disabled = false;
-        this.showBanner(_('Fan control:') + ' ' + ((e && e.message) ? e.message : e));
-      });
+      .catch(e => fail(reason(e)))
+      .then(() => { this._fanBusy = false; btn.disabled = false; });
   },
 
   // Returns null when there is nothing to control, so a passively cooled
@@ -2657,93 +2821,84 @@ return view.extend({
     if (!st || !st.controllable || !st.control_enabled) return null;
     const self = this;
 
-    const mode   = E('span', { class:'th-fan-mode th-fan-auto' }, '…');
+    const mode   = E('span', { class: 'th-fan-mode th-fan-auto' }, '…');
     const slider = E('input', {
       type: 'range', class: 'th-fan-slider',
       min: String(st.min_percent != null ? st.min_percent : 25),
       max: '100', step: '5', value: '50',
       'aria-label': _('Fan speed percent')
     });
-    const pct    = E('span', { class:'th-fan-pct' }, '50%');
-    const apply  = E('button', { type:'button', class:'th-save' }, _('Set'));
-    const auto   = E('button', { type:'button', class:'th-range-btn' }, _('Back to automatic'));
-    const note   = E('div', { class:'th-fan-note' }, '');
-
-    const els = { mode, slider, pct, apply, auto, note, dragging: false };
-    this._fanEls = els;
-
-    slider.addEventListener('input', ()=>{ els.dragging = true; pct.textContent = slider.value + '%'; });
-    slider.addEventListener('change', ()=>{ els.dragging = false; });
-    apply.addEventListener('click', ()=>{
+    const pct   = E('span', { class: 'th-fan-pct' }, '50%');
+    const note  = E('div', { class: 'cbi-value-description' });
+    const apply = button(_('Set'), DO, b => {
       const v = parseInt(slider.value, 10);
       if (!(v >= 0 && v <= 100)) return;
       els.dragging = false;
-      self.doSetFan(v, st.default_minutes || 30);
+      self.fanCall('setFan', { percent: v, minutes: st.default_minutes || 30 }, b);
     });
-    auto.addEventListener('click', ()=>{ els.dragging = false; self.doAutoFan(); });
+    const auto = button(_('Back to automatic'), '', b => {
+      els.dragging = false;
+      self.fanCall('autoFan', null, b);
+    });
 
-    return E('details', { class:'th-settings th-fan-box' }, [
-      E('summary', {}, _('Fan control')),
-      E('div', { class:'th-fan-body' }, [
-        mode, slider, pct, apply, auto, note
-      ])
+    const els = { mode: mode, slider: slider, pct: pct, apply: apply, auto: auto, note: note, dragging: false };
+    this._fanEls = els;
+
+    slider.addEventListener('input', () => { els.dragging = true; pct.textContent = slider.value + '%'; });
+    slider.addEventListener('change', () => { els.dragging = false; });
+
+    return makePanel(_('Fan control'), 'th-fan-box', [
+      formRow(_('Now'), [ mode ]),
+      formRow(_('Speed'), [ slider, pct, apply, auto ], note)
     ]);
   },
 
   // ── Events ─────────────────────────────────────────────────────────────
-  // The collector has always detected threshold crossings and fan stalls and
-  // written them to syslog with `logger -t temp-history`. Nobody reads syslog
-  // on a router, so the app did the hard part and then hid the answer. This
-  // panel is where it comes back.
+  // Threshold crossings, fan stalls, cancelled overrides and series set aside.
+  // They are kept in the package's own log as well as in syslog, so a router
+  // that shut down from heat can still say so after it has come back.
   //
   // Fetched LAZILY, on first expand, rather than with the page payload. Most
-  // visits are "what is it doing right now", and reading the whole ring buffer
+  // visits are "what is it doing right now", and reading the log
   // for a panel nobody opened would be a fork per page load for nothing. It is
   // also deliberately not on the 60-second poller: events are read when asked
   // for, not streamed.
   buildEvents() {
     const self = this;
-    const body = E('div', { class:'th-evt-body' }, [
-      E('div', { class:'th-evt-empty' }, _('Loading…'))
+    this._evtBody = E('div', { class: 'th-evt-body' }, [
+      E('div', { class: 'th-evt-empty' }, _('Loading…'))
     ]);
-    this._evtBody   = body;
     this._evtLoaded = false;
 
-    const refresh = E('button', { type:'button', class:'th-range-btn' }, _('Refresh'));
-    refresh.addEventListener('click', (ev)=>{ ev.preventDefault(); self.loadEvents(); });
-
-    const box = E('details', { class:'th-settings th-evt-box' }, [
-      E('summary', {}, _('Events')),
-      E('div', { class:'th-evt-head' }, [
-        E('span', { class:'th-evt-note' },
-          _('Threshold crossings and fan stalls, newest first. Read from the system log, which is held in RAM and cleared by a reboot.')),
-        refresh
+    const box = makePanel(_('Events'), 'th-evt-box', [
+      E('div', { class: 'th-evt-head' }, [
+        E('span', { class: 'th-evt-note' },
+          _('Threshold crossings, fan stalls and anything else worth knowing about later, newest first. Kept across reboots.')),
+        button(_('Refresh'), 'th-evt-refresh', () => self.loadEvents())
       ]),
-      body
+      this._evtBody
     ]);
     // <details> fires toggle on open AND close; only the first open should
     // fetch. Later opens reuse what is there, and Refresh is how you re-read.
-    box.addEventListener('toggle', ()=>{
+    box.addEventListener('toggle', () => {
       if (box.open && !self._evtLoaded) self.loadEvents();
     });
     return box;
   },
 
-  loadEvents() {
-    const self = this;
-    const body = this._evtBody;
-    if (!body) return Promise.resolve();
+  loadEvents(limit) {
+    if (!this._evtBody) return Promise.resolve();
     this._evtLoaded = true;
-    return this.mutate('getEvents', 60, 8000)
-      .catch(()=>({ supported:false, reason:_('unreachable'), events:[] }))
-      .then(r=>{ self.renderEvents(r); })
-      .catch(()=>{});
+    return this.mutate('getEvents', limit || 60, 8000)
+      .catch(() => ({ supported: false, reason: _('unreachable'), events: [] }))
+      .then(r => { this.renderEvents(r); })
+      .catch(() => {});
   },
 
   renderEvents(r) {
     const body = this._evtBody;
     if (!body) return;
-    while (body.firstChild) body.removeChild(body.firstChild);
+    body.textContent = '';
 
     const evts = (r && Array.isArray(r.events)) ? r.events : [];
     if (!evts.length) {
@@ -2752,12 +2907,12 @@ return view.extend({
       // router that has simply never run hot.
       const why = (r && r.supported === false && r.reason)
         ? _('Events unavailable: ') + r.reason
-        : _('Nothing logged. No sensor has crossed a threshold and no fan has stalled since the last reboot.');
-      body.appendChild(E('div', { class:'th-evt-empty' }, why));
+        : _('Nothing logged. No sensor has crossed a threshold and no fan has stalled.');
+      body.appendChild(E('div', { class: 'th-evt-empty' }, [ why ]));
       return;
     }
 
-    evts.forEach(e=>{
+    evts.forEach(e => {
       // err is the crit crossings and the stalled fans; warning and notice are
       // the approach and the recovery. Colour follows the same three-way split
       // the cards use, so "red on this page" always means the same thing.
@@ -2765,11 +2920,14 @@ return view.extend({
       const cls = (lvl === 'err' || lvl === 'crit' || lvl === 'alert' || lvl === 'emerg')
         ? ' th-evt-err'
         : (lvl === 'warning' || lvl === 'warn') ? ' th-evt-warn' : '';
-      body.appendChild(E('div', { class:'th-evt-row'+cls }, [
-        E('span', { class:'th-evt-ts' }, String(e && e.ts || '')),
-        E('span', { class:'th-evt-msg' }, String(e && e.msg || ''))
+      body.appendChild(E('div', { class: 'th-evt-row' + cls }, [
+        E('span', { class: 'th-evt-ts' }, [ (e && e.t) ? fmtEventTime(e.t) : String(e && e.ts || '') ]),
+        E('span', { class: 'th-evt-msg' }, [ String(e && e.msg || '') ])
       ]));
     });
+
+    if (r.total > evts.length)
+      body.appendChild(button(_('Show all') + ' ' + r.total, 'th-evt-more', () => this.loadEvents(500)));
   },
 
   // ── Device / firmware footer ───────────────────────────────────────────
@@ -2783,384 +2941,337 @@ return view.extend({
   buildDevice(data) {
     const d = data && data.device;
     if (!d) return null;
-
-    const parts = [];
-    const sep = () => E('span', { class:'th-dev-sep' }, '·');
-
-    if (d.model)
-      parts.push(E('span', { class:'th-dev-model' }, d.model));
-
-    // GL: 4.9.1 release build 1122 (2026-01-15) — the version is the useful
-    // part, so it takes the readable colour and the build metadata stays dim.
-    if (d.gl_version) {
-      if (parts.length) parts.push(sep());
-      const gl = [ E('span', { class:'th-dev-key' }, 'GL '),
-                   E('span', { class:'th-dev-val' }, d.gl_version) ];
-      if (d.gl_type)  gl.push(E('span', { class:'th-dev-key' }, ' ' + d.gl_type));
-      if (d.gl_build) gl.push(E('span', { class:'th-dev-key' }, ' build ' + d.gl_build));
-      if (d.gl_date)  gl.push(E('span', { class:'th-dev-key' }, ' (' + d.gl_date + ')'));
-      parts.push(E('span', {}, gl));
-    }
-
-    if (d.openwrt) {
-      if (parts.length) parts.push(sep());
-      parts.push(E('span', { class:'th-dev-owrt' }, d.openwrt));
-    }
-
-    if (d.kernel) {
-      if (parts.length) parts.push(sep());
-      parts.push(E('span', { class:'th-dev-key' }, 'Linux ' + d.kernel));
-    }
-
-    if (!parts.length) return null;
-    return E('div', { class:'th-device' }, parts);
+    const gl = !d.gl_version ? '' : 'GL ' + d.gl_version + (d.gl_type ? ' ' + d.gl_type : '') +
+      (d.gl_build ? ' build ' + d.gl_build : '') + (d.gl_date ? ' (' + d.gl_date + ')' : '');
+    const parts = [ d.model, gl, d.openwrt, d.kernel ? 'Linux ' + d.kernel : '' ];
+    if (!parts.some(p => p)) return null;
+    return E('div', { class: 'th-device' }, kids(parts.map((p, i) => p
+      ? E('span', { class: 'th-dev-part' + (i ? '' : ' th-dev-model') }, [ p ]) : null)));
   },
 
-  setRange(secsAgo, activeBtn) {
-    if(!this._chart) return;
-    // Every chart, not just the temperatures. Comparing "was it hot because it
-    // was busy" across two charts showing two different windows is exactly the
-    // question this page is meant to answer, and answering it wrongly is worse
-    // than not offering the button.
-    this._chart.zoomTo(secsAgo);
-    if(this._sysChart) this._sysChart.zoomTo(secsAgo);
-    document.querySelectorAll('.th-range-btn').forEach(b=>{
-      b.className='th-range-btn'+(b===activeBtn?' th-active':'');
+  // ── Ranges ─────────────────────────────────────────────────────────────
+  // Every chart follows, because they share one window. Comparing "was it hot
+  // because it was busy" across two charts showing two different stretches is
+  // exactly the question this page is meant to answer, and answering it wrongly
+  // is worse than not offering the button.
+  //
+  // The uptime chart is the exception in the long-term view: uptime is not in
+  // the daily summary, so it goes on showing what there is of it.
+  setRange(range) {
+    if (!this._chart) return;
+    if (range.long) {
+      this._win.last(0);
+      this.openLong(range);
+      return;
+    }
+    this.closeLong();
+    this._longNote.textContent = '';
+    this._win.last(range.secs);
+  },
+
+  buildRanges(data) {
+    const defs = [
+      { key:'24h', secs:86400 }, { key:'7d', secs:604800 },
+      { key:'full', secs:0 },
+      { key:'1y', secs:0, long:true }, { key:'all', secs:0, long:true }
+    ];
+    this._ranges = defs.map(r => {
+      r.btn = E('button', { type: 'button', class: 'th-plain th-range-btn' }, [ r.key ]);
+      r.btn.addEventListener('click', () => this.setRange(r));
+      return r;
+    });
+    this._ranges.find(r => r.key === '1y').btn.title =
+      _('One average per day, kept for good');
+    const all = this._ranges.find(r => r.key === 'all').btn;
+    all.textContent = _('All');
+    all.style.display = 'none';
+    // One for all the charts, since they always show the same stretch.
+    this._resetZoom = E('button', { type: 'button', class: 'th-plain th-reset-zoom', style: 'display:none' },
+      _('Reset zoom'));
+    this._resetZoom.addEventListener('click', () => (this._long ? this._longWin : this._win).last(0));
+    this.updateRanges(data);
+    this.paintRanges();
+    return E('div', { class: 'th-tools' }, [
+      this._resetZoom,
+      E('div', { class: 'th-ranges', role: 'group', 'aria-label': _('Time range') }, this._ranges.map(r => r.btn))
+    ]);
+  },
+
+  // How much history there is to choose from follows max_rows.
+  updateRanges(data) {
+    const rows = data.max_rows || 2880;
+    this._ranges.forEach(r => {
+      if (r.key === 'full') r.btn.textContent = fmtSpan(rows);
+      else if (!r.long) r.btn.style.display = (r.secs / COLLECT_INTERVAL < rows) ? '' : 'none';
     });
   },
 
+  // None is lit while a dragged range is showing: it is not any of them.
+  paintRanges() {
+    const long = !!this._long, win = long ? this._longWin : this._win;
+    const span = win ? win.span() : 0;
+    const lit = this._ranges.find(r => !!r.long === long && r.secs === span);
+    this._ranges.forEach(r => {
+      r.btn.classList.toggle('th-active', r === lit);
+      r.btn.setAttribute('aria-pressed', r === lit ? 'true' : 'false');
+    });
+    if (this._resetZoom) this._resetZoom.style.display = (win && win.picked()) ? '' : 'none';
+  },
+
+  toggleLine(chart, series, legend, i) {
+    if (!chart || !series[i]) return;
+    series[i].hidden = !series[i].hidden;
+    legend.paint(series);
+    this.fanRoom();
+    chart.redraw();
+  },
+
+  // ── The page ───────────────────────────────────────────────────────────
   render(data) {
     this._destroyed = false;
+    const root = this._root = E('div', { class: 'cbi-map th-root' }, [ E('style', {}, [ STYLE ]) ]);
+    const put = nodes => { kids(nodes).forEach(n => root.appendChild(n)); return root; };
 
-    if (data && data.error) {
-      return E('div', {}, [
+    if (!data || data.error || !data.sensors || !data.sensors.length) {
+      this.restyle();
+      return put([
         pageTitle(_('Temperature History')),
-        E('p', { style:'color:var(--th-dim);font-style:italic' }, _('Error: ') + data.error)
-      ]);
-    }
-
-    if (!data || !data.sensors || !data.sensors.length) {
-      return E('div', {}, [
-        pageTitle(_('Temperature History')),
-        E('p', { style:'color:var(--th-dim);font-style:italic' },
-          _('No data yet. Run: /usr/libexec/temp-history/collect-temp-history.sh'))
+        E('div', { class: 'cbi-map-descr' }, [ data && data.error
+          ? _('Error: ') + data.error
+          : _('No data yet. The first reading is taken within 15 minutes. To take one now, run /usr/libexec/temp-history/collect-temp-history.sh over SSH and reload this page.') ])
       ]);
     }
 
     // Apply the payload's thresholds BEFORE anything reads them. The cards
-    // below colour themselves through tempClass(), and buildSettings() seeds
-    // its fields from TH — without this both used the compiled-in 65/80 until
-    // the first full poll ten minutes later, so a router configured to 70/85
-    // showed the wrong colours (and the wrong numbers in Settings) on load.
+    // colour themselves by them, and buildSettings() seeds its fields from TH —
+    // without this both used the compiled-in 65/80 until the first full poll
+    // ten minutes later, so a router configured to 70/85 showed the wrong
+    // colours (and the wrong numbers in Settings) on load.
     this.applyThresholds(data);
+    this._data = data;
+    this._gotData = Date.now();
+    this._series = [];
+    this._fanTop = [];
+    this._fanSeen = [];
+    this._manual = null;
+    this._notice = null;
+    this._warnings = [];
+    this._sysSeries = [];
+    this._win = makeTimeWindow();
+    this._longWin = makeTimeWindow();
+    this._win.onChange(() => this.paintRanges());
+    this._longWin.onChange(() => this.paintRanges());
+    // Before anything is on screen, so nothing is seen changing colour.
+    this.restyle();
 
-    const { sensors, current=[], min=[], max=[], min_ts=[], max_ts=[], avg_today=[] } = data;
-    const self = this;
+    // ── Title and status ─────────────────────────────────────────────────
+    // How old the newest sample is comes first. There is a banner for
+    // collection having stopped outright, but until that fires a frozen
+    // history is indistinguishable from a quiet one, because the cards keep
+    // updating from a direct sensor read. "4 minutes ago" is reassurance and
+    // "6 hours ago" is caught by eye before the chart is misread as a flat
+    // afternoon.
+    const flushBtn = button(_('Flush to Flash'), '', () => this.doFlush());
+    flushBtn.id = 'th-flush-btn';
+    flushBtn.title = _('Commit the RAM buffer to flash storage now');
+    this._ageEl = E('span', { class: 'th-age' });
+    this._statusEls = { rows: E('span'), sensors: E('span'), buf: E('span'), flushBtn: flushBtn };
+    this._bannerEl = E('div', { class: 'alert-message warning th-banner', style: 'display:none' });
 
-    // ── Status bar, built once ─────────────────────────────────────────────
-    const stRows    = E('span', {}, '…');
-    const stSensors = E('span', {}, '…');
-    const stBuf     = E('span', {}, '…');
-    const flushBtn  = E('button', {
-      type: 'button',
-      class: 'th-flush-btn',
-      id: 'th-flush-btn',
-      title: _('Commit the RAM buffer to flash storage now')
-    }, 'Flush to Flash ⬇');
-    flushBtn.addEventListener('click', ()=>self.doFlush());
+    // ── Cards and charts ─────────────────────────────────────────────────
+    this._cardsEl = E('div', { class: 'th-cards' }, this.buildCards(data));
 
-    // Raw TSV download. A plain link, not a fetch-and-blob: the browser
-    // streams it straight from the CGI, so a 30-day file never has to be held
-    // in memory, and the link still works if this JS is broken.
-    const exportLink = E('a', {
-      class: 'th-export',
-      // Same absolute path the three fetches use — not L.env.cgi_base, which
-      // points at LuCI's own dispatcher rather than this sibling script.
-      href: CGI_URL + '?export=temp',
-      title: _('Download the raw 15-minute series as TSV, for a spreadsheet'),
-      download: 'temp-history.tsv'
-    }, _('Export TSV'));
+    const about = () => E('span', { class: 'th-h-note' });
+    this._chartAbout = about();
+    this._sysAbout   = about();
+    this._longNote   = E('div', { class: 'th-long-note' });
+    this._plot       = E('div', { class: 'th-plot th-plot-main' });
+    const uptimePlot = E('div', { class: 'th-plot' });
+    const sysPlot    = this.hasSys(data) ? E('div', { class: 'th-plot' }) : null;
 
-    // How old the newest sample is. There is already a banner for collection
-    // having stopped outright, but that only fires past 2.5 intervals — and
-    // until it does, a frozen history is indistinguishable from a quiet one,
-    // because the live cards keep updating from a direct sensor read. This is
-    // the at-a-glance version: it is always on screen, so "4 minutes ago" is
-    // reassurance and "6 hours ago" is caught by eye before the chart is
-    // misread as a flat afternoon.
-    // The separator lives INSIDE the span, so a payload with no timestamps
-    // (the 21.02 CGI on an empty history) leaves no dangling middle dot.
-    const stAge = E('span', { class:'th-age' }, '');
-    this._ageEl = stAge;
+    const names = shortNames(data.sensors);
+    const fans  = (data.fan_history && data.fan_history.length && data.fans) ? data.fans : [];
+    this._legend = makeLegend(
+      names.map((n, i) => ({ label: n, title: sensorHint(data.sensors[i]), ink: 'var(--th-s' + (i % LINES.dark.length) + ')' }))
+        .concat(fans.map((n, k) => ({ label: n, ink: 'var(--th-f' + (k % 2) + ')' }))),
+      'th-litem-',
+      i => this.toggleLine(this._chart, this._series, this._legend, i),
+      i => this.standOut(this._chart, i === null ? null : names.concat(fans)[i]));
+    this._sysLegend = !sysPlot ? null : makeLegend(
+      SYSTEM.map(t => ({ label: t.name, ink: 'var(--th-s' + t.ink + ')' })), 'th-sitem-',
+      i => this.toggleLine(this._sysChart, this._sysSeries, this._sysLegend, i),
+      i => this.standOut(this._sysChart, i === null ? null : SYSTEM[i].name));
 
-    const statusBar = E('div', { class:'th-status-bar' }, [
-      stRows, ' · ', stSensors, ' · ',
-      '15-min intervals · ',
-      stBuf, stAge, ' · ', flushBtn, ' ', exportLink
+    // What the pointer can do, in the words that fit the pointer. The
+    // stylesheet shows one of the two.
+    const hint = E('div', { class: 'th-hint' }, [
+      E('span', { class: 'th-hint-mouse' }, _('Drag to zoom in, double-click to zoom out')),
+      E('span', { class: 'th-hint-touch' }, _('Slide a finger along a chart to read it'))
     ]);
 
-    const banner = E('div', { class:'th-banner', style:'display:none' }, '');
-    this._bannerEl = banner;
-    this._statusEls = { rows: stRows, sensors: stSensors, buf: stBuf, flushBtn: flushBtn };
-
-    // The live CPU and memory readings are CARDS, in the same row as the
-    // sensors — they are the same kind of thing (one number, now, with a bar)
-    // and a second bespoke tile style beside them read as a different widget
-    // for no reason. They carry no min/max/avg because none is recorded for
-    // them, so the card is simply shorter.
-    // No per-card colour. These are cards in the sensors' row, so they take
-    // the theme's card styling exactly as the sensors do — the value in
-    // --th-good and the bar in the theme gradient. Colouring them by series
-    // made three cards shout in three different colours next to five that
-    // did not, which read as a status signal none of them was carrying.
-    // The series colours belong on the CHART, where they identify a line.
-    const sysCardDefs = [
-      { key:'cpu',        label:_('CPU Usage')   },
-      { key:'mem',        label:_('RAM Used')    },
-      { key:'mem_cached', label:_('RAM + Cache') }
-    ];
-    const sysCards = sysCardDefs.map((t, j) => {
-      const num  = E('span', { class:'th-val-num' }, '—');
-      const fill = E('div', { class:'th-bar-fill', style:'width:0%' });
-      const val  = E('div', { class:'th-val' }, [
-        num, E('span', { class:'th-unit' }, ' %')
-      ]);
-      // The same three stat rows the sensors carry, in the same classes, so
-      // they line up across the row. There is no reset button: the min/max
-      // reset writes a per-sensor cutoff and there is no equivalent for these.
-      const hi = E('div', { class:'th-stat th-hi' });
-      const lo = E('div', { class:'th-stat th-lo' });
-      const av = E('div', { class:'th-stat th-av' });
-      const resetBtn = E('button', {
-        type: 'button',
-        class: 'th-reset-minmax',
-        title: _('Reset min/max records for this'),
-        'aria-label': _('Reset min/max records for') + ' ' + t.label
-      }, '↺');
-      resetBtn.addEventListener('click', ()=>self.doResetSys(j, resetBtn, t.label));
-      return {
-        key: t.key, idx: j, num, fill, val, hi, lo, av,
-        node: E('div', { class:'th-card th-card-sys' }, [
-          resetBtn,
-          E('div', { class:'th-label', title:t.label }, t.label),
-          val,
-          E('div', { class:'th-bar' }, fill),
-          hi, lo, av
-        ])
-      };
-    });
-    this._sysEls = sysCards;
-
-    const cards = E('div', { class:'th-cards' },
-      sensors.map((name,i)=>{
-        const v   = parseFloat(current[i])||0;
-        const pct = Math.min(100,Math.max(0,(v-20)/80*100));
-        const valEl = E('div', { class:tempClass(v), title:toDisp(current[i])+' °C' }, [
-          E('span', { class:'th-val-num' }, toInt(current[i])),
-          E('span', { class:'th-unit' }, ' °C')
-        ]);
-        const resetMinMaxBtn = E('button', {
-          type: 'button',
-          class: 'th-reset-minmax',
-          title: _('Reset min/max records for this sensor'),
-          'aria-label': _('Reset min/max records for') + ' ' + name
-        }, '↺');
-        resetMinMaxBtn.addEventListener('click', ()=>self.doResetMinMax(i, resetMinMaxBtn, name));
-        return E('div', { class:'th-card'+(v>=TH.crit?' th-hot':v>=TH.warn?' th-warm':''), id:'th-card-'+i }, kids([
-          resetMinMaxBtn,
-          // The title carries the explanation where there is one. Falling back
-          // to the name itself is not redundant: the label is ellipsised when
-          // it does not fit, and hovering is the only way to read it in full.
-          E('div', { class:'th-label', title:(sensorHint(name) || name) }, name),
-          valEl,
-          E('div', { class:'th-bar' }, E('div',{class:'th-bar-fill',style:`width:${pct}%`})),
-          E('div', { class:'th-stat th-hi' }, [
-            E('span',{class:'th-arrow-hi'},'↑ '),
-            E('strong',{},toDisp(max[i])+'°C'),
-            E('span',{class:'th-stat-ts'},'  '+fmtDT(max_ts[i]))
-          ]),
-          E('div', { class:'th-stat th-lo' }, [
-            E('span',{class:'th-arrow-lo'},'↓ '),
-            E('strong',{},toDisp(min[i])+'°C'),
-            E('span',{class:'th-stat-ts'},'  '+fmtDT(min_ts[i]))
-          ]),
-          E('div', { class:'th-stat th-av' }, [
-            E('span',{class:'th-arrow-avg'},'~ '),
-            E('span',{style:'color:var(--th-dim)'},'avg today '),
-            E('strong',{},toDisp(avg_today[i])+'°C')
-          ]),
-          // Fans are not per-sensor, so they are listed once, on the first
-          // card, rather than repeated or faked onto every sensor.
-          (i === 0 && data.fans && data.fans.length)
-            ? E('div', { class:'th-rpm' }) : null
-        ]));
-      }).concat(sysCards.map(c => c.node))
-    );
-
-    const RANGES = [['24h',86400],['7d',604800],['30d',0]];
-    const rangeBtns = E('div', { class:'th-range-btns' },
-      RANGES.map(([label, secs])=>{
-        const btn = E('button', { type:'button', class:'th-range-btn'+(label==='30d'?' th-active':'') }, label);
-        btn.addEventListener('click', ()=>self.setRange(secs, btn));
-        return btn;
-      })
-    );
-
-    const canvas     = E('canvas');
-    const resetBtn   = E('button', { type:'button', class:'th-reset-zoom' }, 'Reset Zoom ↺');
-    const canvasWrap = E('div', { class:'th-canvas-wrap' }, [canvas, resetBtn]);
-
-    // Legend — real buttons, so they are reachable by Tab and operable by
-    // Enter/Space. They were plain divs with a click handler, i.e. invisible
-    // to keyboard and screen-reader users.
-    // Fans get legend entries as well, so they can be toggled off the chart
-    // exactly like a sensor.
-    const legendNames = sensors.concat(
-      (data.fan_history && data.fan_history.length && data.fans) ? data.fans : []);
-    const legendColor = (i) => (i < sensors.length)
-      ? COLORS[i % COLORS.length]
-      : FAN_COLORS[(i - sensors.length) % FAN_COLORS.length];
-    const legendItems = legendNames.map((name,i)=>
-      E('button', {
-        type: 'button',
-        class: 'th-legend-item',
-        id: 'th-litem-'+i,
-        'aria-pressed': 'true',
-        // What the sensor IS comes first; what the button DOES second. A
-        // legend entry is self-evidently clickable, so the explanation is
-        // the part worth the hover.
-        title: (sensorHint(name) ? sensorHint(name) + '\n\n' : '') +
-               _('Show or hide this series on the chart')
-      }, [
-        E('span', { class:'th-legend-dot', id:'th-ldot-'+i, style:'background:'+legendColor(i) }),
-        name
-      ])
-    );
-    legendItems.forEach((item,i)=>{
-      item.addEventListener('click',()=>{
-        if(!self._series[i]) return;
-        self._series[i].hidden=!self._series[i].hidden;
-        item.className='th-legend-item'+(self._series[i].hidden?' th-hidden':'');
-        item.setAttribute('aria-pressed', self._series[i].hidden ? 'false' : 'true');
-        if(self._chart) self._chart.update(self._labels, self._series);
-      });
-    });
-    const legend = E('div', { class:'th-legend' }, legendItems);
-
-    const chartBox = E('div', { class:'th-chart-box' }, [
-      E('div', { class:'th-chart-label' }, _('Temperatures — °C · fan rpm on the right  (drag to zoom · double-click to reset)')),
-      rangeBtns,
-      canvasWrap,
-      legend
+    const chartBox = E('div', { class: 'cbi-section th-box' }, [
+      E('h3', {}, [ _('Temperatures'), this._chartAbout ]),
+      this.buildRanges(data),
+      this._plot,
+      E('div', { class: 'th-legend' }, this._legend.items.concat([ hint ])),
+      this._longNote
     ]);
-
-    const fanControl = this.buildFanControl(data);
-
-    const hasSys = !!(data.sys_now || (data.sys_history && data.sys_history.length));
-    let sysCanvas = null, sysBox = null, sysReset = null;
-    if (hasSys) {
-      sysCanvas = E('canvas');
-      sysReset  = E('button', { type:'button', class:'th-reset-zoom' }, _('Reset Zoom ↺'));
-      sysBox = E('div', { class:'th-chart-box' }, [
-        E('div', { class:'th-chart-label' }, _('System — CPU and memory, %  (drag to zoom · double-click to reset)')),
-        E('div', { class:'th-uptime-wrap' }, [sysCanvas, sysReset])
-      ]);
-      sysReset.addEventListener('click', ()=>{ if(self._sysChart) self._sysChart.resetZoom(); });
-    } else {
-      this._sysEls = null;
-    }
-
-    const uptimeCanvas = E('canvas');
-    const uptimeWrap   = E('div', { class:'th-uptime-wrap' }, uptimeCanvas);
-    // Current uptime beside the chart title. The number was only ever readable
-    // by hovering the far right-hand end of the plot, which is a lot of mouse
+    const sysBox = !sysPlot ? null : E('div', { class: 'cbi-section th-box' }, [
+      E('h3', {}, [ _('CPU and memory'), this._sysAbout ]),
+      sysPlot,
+      E('div', { class: 'th-legend' }, this._sysLegend.items)
+    ]);
+    // Current uptime beside the title. The number was only ever readable by
+    // hovering the far right-hand end of the plot, which is a lot of mouse
     // travel for the one value most people came to read.
-    const uptimeNow    = E('span', { class:'th-uptime-now' }, '');
-    this._uptimeNowEl  = uptimeNow;
-    const uptimeBox    = E('div', { class:'th-chart-box' }, [
-      E('div', { class:'th-chart-label' }, [
-        _('Uptime — red dashes mark reboots'), uptimeNow
-      ]),
-      uptimeWrap
+    this._uptimeNowEl = E('div', { class: 'th-tools th-uptime-now' });
+    const uptimeBox = E('div', { class: 'cbi-section th-box' }, [
+      E('h3', {}, [ _('Uptime'), E('span', { class: 'th-h-note' }, _('Dashed lines mark restarts')) ]),
+      this._uptimeNowEl,
+      uptimePlot
     ]);
 
-    if (!this._tip) {
-      this._tip = E('div', { class:'th-tooltip' });
-      document.body.appendChild(this._tip);
-    }
+    put([
+      pageTitle(_('Temperature History')),
+      E('div', { class: 'cbi-map-descr th-descr' }, [
+        E('div', { class: 'th-about' }, [
+          E('div', {}, _('Live readings, recent history and a long-term view.')),
+          E('div', { class: 'th-status' }, [
+            this._ageEl, this._statusEls.rows, ' ' + _('from') + ' ', this._statusEls.sensors,
+            ', ' + _('one every 15 minutes') + ', ', this._statusEls.buf, '.' ])
+        ]),
+        E('div', { class: 'th-actions' }, [
+          flushBtn,
+          // A plain link, not a fetch-and-blob: the browser streams it straight
+          // from the CGI, so a 30-day file never has to be held in memory. The
+          // same absolute path the fetches use — not L.env.cgi_base, which
+          // points at LuCI's own dispatcher rather than this sibling script.
+          E('a', { class: 'btn cbi-button th-export', href: CGI_URL + '?export=temp', download: 'temp-history.tsv',
+                   title: _('Download the raw 15-minute series as TSV, for a spreadsheet') }, _('Export TSV'))
+        ])
+      ]),
+      E('div', { class: 'th-body' }, kids([
+        this._bannerEl,
+        this._cardsEl,
+        chartBox,
+        sysBox,                       // null when the router reported no CPU/memory
+        uptimeBox,
+        this.buildFanControl(data),   // null on passively cooled hardware
+        this.buildEvents(),
+        this.buildSettings(data),
+        this.buildDevice(data)        // null when the router told us nothing
+      ]))
+    ]);
+    this.updateCards(data);
+    this.updateFanControl(data);
+    this.updateStatus(data);
+    this.checkSchema(data);
 
-    resetBtn.addEventListener('click',()=>{
-      if(self._chart) self._chart.resetZoom();
-      document.querySelectorAll('.th-range-btn').forEach((b,i)=>{
-        b.className='th-range-btn'+(i===2?' th-active':'');
-      });
-    });
-
-    // Chart construction is deferred until the canvases are laid out, but the
-    // old `setTimeout(..., 50)` was a race: navigating away inside that window
-    // ran destroy() first, then this callback built two ResizeObservers on
-    // detached nodes and re-took a reference to the already-removed tooltip —
-    // both leaked for the life of the page. rAF fires on the next frame after
-    // layout, and _destroyed short-circuits it if the view is already gone.
-    let initTries = 0;
-    const initCharts = ()=>{
-      self._initRaf = null;
-      if (self._destroyed) return;
-      // The framework appends render()'s return value in a microtask, so the
-      // canvas is normally connected by the first frame. Retry briefly rather
-      // than silently never building the chart if that ever changes.
-      if (!canvas.isConnected) {
-        if (++initTries > 60) return;
-        self._initRaf = requestAnimationFrame(initCharts);
+    // The charts need a place and a size, and the framework puts the page in
+    // after this has returned, normally before the next frame. Retried
+    // briefly rather than silently never building them if that ever changes.
+    // Everything that would outlive the page is only set up once it is there.
+    let tries = 0;
+    const begin = () => {
+      this._initRaf = null;
+      if (this._destroyed) return;
+      if (!root.isConnected) {
+        if (++tries <= 60) this._initRaf = requestAnimationFrame(begin);
         return;
       }
-      self._chart = makeChart(canvas, self._tip, resetBtn);
-      self._uptimeChart = makeUptimeChart(uptimeCanvas, self._tip);
-      if (sysCanvas) self._sysChart = makeSysChart(sysCanvas, self._tip, sysReset);
-      self.updateChart(data);
-      self.updateUptime(data);
-      self.updateSysChart(data);
-      self.updateSysNow(data);
-      self.updateFanControl(data);
-      self.updateStatus(data);
-      self.checkSchema(data);
+      const unit = (s, v) => v == null ? '—' : s.fan ? fmtRpm(v) : v.toFixed(1) + ' °C';
+      const bare = (s, v) => unit(s, v).replace(/ .*/, '');
+      this._chart = makeTimeChart(this._plot, {
+        name: _('Temperatures'),
+        scale: tempScale,
+        lines: () => [ { v: TH.warn, ink: LOOK.warn, text: _('Warning') + ' ' + TH.warn + '°' },
+                       { v: TH.crit, ink: LOOK.hot,  text: _('Critical') + ' ' + TH.crit + '°' } ],
+        text: (s, v, lo, hi) => unit(s, v) + (lo != null ? '  (' + bare(s, lo) + ' – ' + bare(s, hi) + ')' : '')
+      });
+      if (sysPlot) this._sysChart = makeTimeChart(sysPlot, {
+        name: _('CPU and memory'),
+        scale: pctScale, ink: s => s.over ? LOOK.cache : null, text: (s, v) => fmtPct(v)
+      });
+      this._uptimeChart = makeTimeChart(uptimePlot, {
+        name: _('Uptime'),
+        scale: uptimeScale, ink: () => LOOK.accent, whole: true, text: (s, v) => fmtUptimeLong(v)
+      });
+      this.layout();
+      this.updateChart(data);
+      this.updateUptime(data);
+      this.updateSysChart(data);
+      this.watch();
     };
-    this._initRaf = requestAnimationFrame(initCharts);
+    this._initRaf = requestAnimationFrame(begin);
+    return root;
+  },
 
-    let fullPollCounter = 0;
+  // Fits the page to its own width rather than the window's: how much a theme
+  // leaves for it beside a menu is not known here.
+  layout() {
+    const el = this._cardsEl, w = el ? el.clientWidth : 0;
+    if (!w) return;
+    const em = LOOK.size || 13, gap = parseFloat(window.getComputedStyle(el).columnGap) || 8;
+    el.style.gridTemplateColumns =
+      'repeat(' + evenColumns(el.childElementCount, w, em * 10.6, gap) + ', minmax(0, 1fr))';
+    this._root.classList.toggle('th-narrow', w < em * 46);
+  },
+
+  restyle() {
+    readTheme(this._root, this._root.parentElement || document.getElementById('view') || document.body);
+    [ this._chart, this._sysChart, this._uptimeChart ].forEach(c => { if (c) c.redraw(); });
+  },
+
+  // ── While the page is open ─────────────────────────────────────────────
+  watch() {
+    let count = 0;
     // poll.add() returns a boolean, not a handle — poll.remove() matches on
     // function identity, so keep a reference to the callback itself.
-    this._pollFn = ()=>{
-      if (self._destroyed) return Promise.resolve();
-      fullPollCounter++;
-      if(fullPollCounter % 10 === 0){
-        return self.fetchFull().then(fresh=>{
-          if(self._destroyed) return;
-          self.applyFull(fresh);
-        }).catch(()=>{});
-      }
-      return self.fetchLive().then(live=>{
-        if(self._destroyed) return;
-        if(live&&!live.error) self.updateCards(live);
-      }).catch(()=>{});
+    //
+    // A tab nobody is looking at does not ask. LuCI's own poller keeps going
+    // in the background, which is the router reading its sensors once a minute
+    // for a page that may have been left open for days.
+    //
+    // The poller calls this once as soon as it starts, which is right after
+    // the page has fetched everything.
+    this._pollFn = () => {
+      if (this._destroyed || document.hidden || Date.now() - this._gotData < 30000) return Promise.resolve();
+      // Or as soon as a manual speed should have run out, which the light
+      // answer says nothing about.
+      if (++count % 10 === 0 || (this._manual && Date.now() > this._manual.until + 5000)) return this.refresh();
+      return this.fetchLive().then(live => {
+        if (this._destroyed) return;
+        if (live && !live.error) { this._gotData = Date.now(); this.updateCards(live); }
+      }).catch(() => {});
     };
     poll.add(this._pollFn, 60);
 
-    return E('div', {}, kids([
-      pageTitle(_('Temperature History')),
-      E('p', { class:'th-desc cbi-map-descr' },
-        _('Live readings with 30-day history. Drag chart to zoom. Click legend to toggle sensors.')),
-      banner,
-      statusBar,
-      fanControl,                 // null on passively cooled hardware
-      this.buildEvents(),
-      this.buildSettings(data),
-      cards,
-      chartBox,
-      sysBox,                     // null when the router reported no CPU/memory
-      uptimeBox,
-      this.buildDevice(data)      // null when the router told us nothing
-    ]));
+    // Back in front: catch up at once instead of showing old numbers until the
+    // next minute is over.
+    this._wakeFn = () => {
+      if (this._destroyed || document.hidden || Date.now() - this._gotData < 60000) return;
+      this._gotData = Date.now();
+      this.refresh();
+    };
+    document.addEventListener('visibilitychange', this._wakeFn);
+
+    // The theme can change its colours under the page: a switch between light
+    // and dark, or settings of its own that apply at once. Read a second time
+    // after the change has faded in.
+    const changed = () => {
+      this._timers.forEach(clearTimeout);
+      this._timers = [ 60, 500 ].map(ms => setTimeout(() => { if (!this._destroyed) this.restyle(); }, ms));
+    };
+    this._themeObs = new MutationObserver(changed);
+    this._themeObs.observe(document.documentElement, { attributes: true });
+    this._schemeMq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+    this._schemeFn = changed;
+    if (this._schemeMq && this._schemeMq.addEventListener) this._schemeMq.addEventListener('change', changed);
+
+    // Themes that change pages without reloading take the page out and say
+    // nothing. Its size going to zero is the sign.
+    this._sizeObs = new ResizeObserver(() => { if (this._root.isConnected) this.layout(); else this.destroy(); });
+    this._sizeObs.observe(this._root);
   },
 
   handleSaveApply: null,
@@ -3175,21 +3286,18 @@ return view.extend({
     // kept hitting the CGI (forking sh + awk on the router) for the rest of
     // the browser session, and every tenth tick pulled the full history.
     if (this._pollFn) { poll.remove(this._pollFn); this._pollFn = null; }
-
+    if (this._wakeFn) { document.removeEventListener('visibilitychange', this._wakeFn); this._wakeFn = null; }
+    if (this._schemeMq && this._schemeMq.removeEventListener) this._schemeMq.removeEventListener('change', this._schemeFn);
+    if (this._themeObs) this._themeObs.disconnect();
+    if (this._sizeObs)  this._sizeObs.disconnect();
+    this._timers.forEach(clearTimeout);
     if (this._initRaf !== null) { cancelAnimationFrame(this._initRaf); this._initRaf = null; }
-    if (this._chart)       { this._chart.destroy();       this._chart = null; }
-    if (this._uptimeChart) { this._uptimeChart.destroy(); this._uptimeChart = null; }
-    if (this._sysChart)    { this._sysChart.destroy();    this._sysChart = null; }
-    if (this._tip && this._tip.parentNode) {
-      this._tip.parentNode.removeChild(this._tip);
-      this._tip = null;
-    }
-    this._statusEls = null;
-    this._bannerEl  = null;
-    this._fanEls    = null;
-    this._sysEls    = null;
-    this._ageEl        = null;
-    this._evtBody      = null;
-    this._uptimeNowEl  = null;
-  },
+    [ '_chart', '_sysChart', '_uptimeChart' ].forEach(k => { if (this[k]) { this[k].destroy(); this[k] = null; } });
+
+    [ '_schemeMq', '_themeObs', '_sizeObs', '_statusEls', '_bannerEl', '_fanEls', '_cards', '_cardsEl', '_ageEl',
+      '_evtBody', '_uptimeNowEl', '_chartAbout', '_sysAbout', '_longNote', '_long', '_legend', '_sysLegend',
+      '_plot', '_resetZoom' ].forEach(k => { this[k] = null; });
+    this._ranges = [];
+    this._timers = [];
+  }
 });

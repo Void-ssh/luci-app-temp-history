@@ -6,8 +6,11 @@
 #
 # Modes (via QUERY_STRING):
 #   (default)    Full payload: history (downsampled), min/max, today avg,
-#                uptime, configured thresholds, schema state
-#   ?live=1      Lightweight: current readings only (~200 bytes). Used by 60s poll.
+#                uptime, reboots, outages, configured thresholds, schema state
+#   ?live=1      Lightweight: current readings only (~200 bytes). Used by 60s poll,
+#                and stable enough for anything else that wants the readings
+#                (the README has a Home Assistant example).
+#   ?export=X    One series as a TSV download: temp, fan, sys, uptime or daily.
 #   ?flush=1     Flush RAM buffer to flash. MUTATING — see the gate below.
 #   ?reset=N     Reset min/max for sensor index N.  MUTATING — see the gate below.
 #
@@ -17,8 +20,11 @@
 #
 # Downsampling strategy (reduces 2880-row payload to ~450 rows):
 #   Last 48 h  → all raw rows (15-min intervals)
-#   48 h – 7 d → one row per hour  (keep first row in each 1-h bucket)
-#   Older      → one row per 4 h   (keep first row in each 4-h bucket)
+#   48 h – 7 d → one row per hour
+#   Older      → one row per 4 h
+# Each of the thinned rows carries the HIGHEST reading of its hour or 4 hours.
+# It used to be the first one, and the rest were dropped: a peak 12 days ago
+# was on the card and nowhere on the chart.
 
 DATA_DIR="/root/website"
 SENSOR_MAP="$DATA_DIR/temp-sensors.conf"
@@ -200,19 +206,24 @@ esac
 # ── Export mode ──────────────────────────────────────────────────────
 # Hands back one of the raw TSVs for spreadsheet work. Read-only, and strictly
 # no more exposed than the JSON already is: the name selects from a FIXED list
-# of four files, so nothing the caller sends is ever used to build a path.
+# of files, so nothing the caller sends is ever used to build a path.
+#
+# What is still in RAM follows what is on flash, or the download would end at
+# the last nightly flush. The event log is not on the list: see events.sh.
 case "$QUERY" in
   *export=*)
     _ex="${QUERY#*export=}"
     _ex="${_ex%%&*}"
+    _exb=""
     case "$_ex" in
-      temp)   _exf="$HISTORY_FILE" ;;
-      fan)    _exf="$FAN_FILE" ;;
-      uptime) _exf="$UPTIME_FILE" ;;
+      temp)   _exf="$HISTORY_FILE"; _exb="$BUF_FILE" ;;
+      fan)    _exf="$FAN_FILE";     _exb="$FAN_BUF" ;;
+      sys)    _exf="$SYS_FILE";     _exb="$SYS_BUF" ;;
+      uptime) _exf="$UPTIME_FILE";  _exb="$UPTIME_BUF" ;;
       daily)  _exf="$DATA_DIR/temp-daily.tsv" ;;
       *)      fail "400 Bad Request" "unknown export" ;;
     esac
-    if [ ! -f "$_exf" ]; then
+    if [ ! -f "$_exf" ] && [ ! -f "$_exb" ]; then
       fail "404 Not Found" "no such series on this router"
     fi
     printf 'Content-Type: text/tab-separated-values; charset=utf-8\r\n'
@@ -220,7 +231,8 @@ case "$QUERY" in
     printf 'Cache-Control: no-store\r\n'
     printf 'X-Content-Type-Options: nosniff\r\n'
     printf '\r\n'
-    cat "$_exf"
+    [ -f "$_exf" ] && cat "$_exf"
+    [ -n "$_exb" ] && [ -f "$_exb" ] && cat "$_exb"
     exit 0
     ;;
 esac
@@ -380,7 +392,7 @@ if [ -r /proc/stat ]; then
         _cb=$(( _cd - _id )); [ "$_cb" -lt 0 ] && _cb=0
         _c10=$(( ( _cb * 1000 + _cd / 2 ) / _cd ))
         [ "$_c10" -gt 1000 ] && _c10=1000
-        CPU_NOW=$(printf '%d.%d' "$(( _c10 / 10 ))" "$(( _c10 % 10 ))")
+        CPU_NOW="$(( _c10 / 10 )).$(( _c10 % 10 ))"
       fi
       ;;
   esac
@@ -407,15 +419,16 @@ if [ -r /proc/meminfo ]; then
   if [ "$_mt" -gt 0 ]; then
     [ "$_ma" -gt "$_mt" ] && _ma="$_mt"
     _mu=$(( ( ( _mt - _ma ) * 1000 + _mt / 2 ) / _mt ))
-    MEM_NOW=$(printf '%d.%d' "$(( _mu / 10 ))" "$(( _mu % 10 ))")
+    MEM_NOW="$(( _mu / 10 )).$(( _mu % 10 ))"
     _mk2=$(( ( ( _mt - _mf ) * 1000 + _mt / 2 ) / _mt ))
-    MEM_NOW_C=$(printf '%d.%d' "$(( _mk2 / 10 ))" "$(( _mk2 % 10 ))")
+    MEM_NOW_C="$(( _mk2 / 10 )).$(( _mk2 % 10 ))"
     MEM_TOTAL_KB="$_mt"
   fi
 fi
 
-SYS_NOW_JSON=$(printf '{"cpu":%s,"mem":%s,"mem_cached":%s,"mem_total_kb":%s}' \
-  "$CPU_NOW" "$MEM_NOW" "$MEM_NOW_C" "$MEM_TOTAL_KB")
+# Plain assignments rather than $(printf ...): each of those is a fork, and the
+# live poll had four of them for four numbers.
+SYS_NOW_JSON="{\"cpu\":$CPU_NOW,\"mem\":$MEM_NOW,\"mem_cached\":$MEM_NOW_C,\"mem_total_kb\":$MEM_TOTAL_KB}"
 
 # Live uptime, for the line above the uptime chart. Read here rather than
 # derived from the newest recorded sample plus elapsed time: that derivation is
@@ -457,11 +470,33 @@ MAX_R=$(uci_get max_rows 2880)
 set -- $(date '+%s %H %M %S')
 NOW=$1; _H="${2#0}"; _M="${3#0}"; _S="${4#0}"
 MIDNIGHT=$(( NOW - ${_H:-0}*3600 - ${_M:-0}*60 - ${_S:-0} ))
-RANGE_48H=$(( NOW - 172800 ))
-RANGE_7D=$(( NOW - 604800 ))
+
+# ── What counts as "now" for the history ──────────────────────────────────
+# Normally the clock. But a router without a battery clock starts out days or
+# weeks in the past until NTP answers, and by that clock everything recorded
+# since then would lie in the future. Until it has been set, the newest row on
+# flash is the better guess.
+REF=$NOW
+_last=""
+[ -s "$HISTORY_FILE" ] && _last=$(tail -n 1 "$HISTORY_FILE" 2>/dev/null)
+_last="${_last%%"$TAB"*}"
+case "$_last" in ''|*[!0-9]*) _last=0 ;; esac
+if [ "$_last" -gt "$(( NOW + 3600 ))" ] && [ "$UP_NOW" != "null" ] && \
+   [ "$UP_NOW" -lt 21600 ]; then
+  REF=$_last
+fi
+RANGE_48H=$(( REF - 172800 ))
+RANGE_7D=$(( REF - 604800 ))
+
+# The chart is drawn on a time axis, so a single row with a nonsense date would
+# squeeze everything else into a corner of it. The lower limit is also what
+# makes "30 days" mean 30 days: the files may hold up to a quarter more, since
+# they are only trimmed now and then.
+OLDEST=$(( REF - MAX_R * 900 ))
+NEWEST=$(( REF + 3600 ))
 
 if [ "$NUM_SENSORS" -eq 0 ]; then
-  printf '{"sensors":[],"current":[],"min":[],"max":[],"min_ts":[],"max_ts":[],"avg_today":[],"history":[],"uptime":[],"fans":[],"fan_rpm":[],"fan_history":[],"sys_history":[],"sys_min":[],"sys_max":[],"sys_min_ts":[],"sys_max_ts":[],"sys_avg_today":[],"sys_now":null,"fan_state":null,"buf_rows":0,"total_rows":0,"warn":%s,"crit":%s,"max_rows":%s,"schema":"empty","fan_schema":"ok"}\n' \
+  printf '{"sensors":[],"current":[],"min":[],"max":[],"min_ts":[],"max_ts":[],"avg_today":[],"history":[],"uptime":[],"reboots":[],"gaps":[],"fans":[],"fan_rpm":[],"fan_history":[],"sys_history":[],"sys_min":[],"sys_max":[],"sys_min_ts":[],"sys_max_ts":[],"sys_avg_today":[],"sys_now":null,"fan_state":null,"buf_rows":0,"total_rows":0,"warn":%s,"crit":%s,"max_rows":%s,"schema":"empty","fan_schema":"ok"}\n' \
     "$WARN_T" "$CRIT_T" "$MAX_R"
   exit 0
 fi
@@ -479,16 +514,22 @@ SYS_RESET_STR=""
 # The collector decides what counts as stalled — how many consecutive samples,
 # and at what duty — and writes its verdict in the fourth field. Re-deciding
 # it here would be a second definition to keep in step with the first.
+#
+# In awk for the escaping: the name is free text, and a quote in it used to
+# break the whole payload on exactly the day a fan had stopped.
 FAN_STALL_JSON=""
-if [ -f "$FAN_STALL" ]; then
-  _fssep=""
-  while IFS="$TAB" read -r _fsn _fsc _fss _fsv; do
-    [ "$_fsv" = "stalled" ] || continue
-    case "$_fss" in ''|*[!0-9]*) _fss=0 ;; esac
-    FAN_STALL_JSON="${FAN_STALL_JSON}${_fssep}{\"name\":\"${_fsn}\",\"since\":${_fss}}"
-    _fssep=","
-  done < "$FAN_STALL"
-fi
+[ -s "$FAN_STALL" ] && \
+  FAN_STALL_JSON=$(awk '
+  function esc(s) {
+    gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s)
+    gsub(/[\001-\037]/, "", s)
+    return s
+  }
+  BEGIN { FS="\t"; sep="" }
+  $4=="stalled" {
+    printf "%s{\"name\":\"%s\",\"since\":%d}", sep, esc($1), $3+0
+    sep=","
+  }' "$FAN_STALL")
 
 # ── Resolve input files (substitute /dev/null for missing files) ───────────
 _uf1="$UPTIME_FILE";  [ -f "$_uf1" ] || _uf1="/dev/null"
@@ -500,8 +541,9 @@ _ff2="$FAN_BUF";      [ -f "$_ff2" ] || _ff2="/dev/null"
 _sf1="$SYS_FILE";     [ -f "$_sf1" ] || _sf1="/dev/null"
 _sf2="$SYS_BUF";      [ -f "$_sf2" ] || _sf2="/dev/null"
 
-# ── Single combined awk pass over all four data files ─────────────────────
-# File order: uptime_flash  uptime_buf  temp_flash  temp_buf
+# ── Single combined awk pass over all the data files ──────────────────────
+# Each series comes as its flash file followed by its RAM buffer, and every
+# row is checked by usable() before anything looks at it.
 #
 # temp-history.tsv carries a schema header as its first line —
 #   #th1<TAB>path0<TAB>path1...
@@ -514,6 +556,8 @@ _sf2="$SYS_BUF";      [ -f "$_sf2" ] || _sf2="/dev/null"
 BODY=$(awk \
   -v n="$NUM_SENSORS" \
   -v midnight="$MIDNIGHT" \
+  -v oldest="$OLDEST" \
+  -v newest="$NEWEST" \
   -v r48="$RANGE_48H" \
   -v r7d="$RANGE_7D" \
   -v reset_str="$RESET_TS_STR" \
@@ -539,15 +583,41 @@ function jnum(v) {
   return v+0
 }
 
+# Inside the window, and later than the row before it in the same series. A
+# date that goes backwards means the clock was wrong for one of the two, and a
+# chart on a time axis can only draw one of them.
+#
+# Nothing recorded for 45 minutes is an outage, whatever the reason was.
+function usable(ts, sr) {
+  if (ts < oldest || ts > newest || ts <= seen[sr]) return 0
+  outage[sr] = (seen[sr] > 0 && ts-seen[sr] > 2700)
+  seen[sr] = ts
+  return 1
+}
+
+# Does this row start a new point on the chart? Every row does for the last 48
+# hours, then one an hour, then one every 4 hours. Any other row only raises
+# the point it falls into. The first row after an outage always starts one, so
+# the line resumes where recording did. All series are thinned by this same
+# rule, so they line up.
+function new_point(ts, sr,   b) {
+  if      (ts >= r48) b = "r" ts
+  else if (ts >= r7d) b = "h" int(ts/3600)
+  else                b = "q" int(ts/14400)
+  if (b == point[sr] && !outage[sr]) return 0
+  point[sr] = b
+  return 1
+}
+
 BEGIN {
   FS="\t"
-  last_bkt_h=-1; last_bkt_4h=-1; hlen=0
-  u_first=1; u_last_bkt_h=-1; u_last_bkt_4h=-1
+  hlen=0; u_first=1
   buf_rows=0; trows=0; uj=""
   schema="legacy"; saw_flash_row=0
   fan_schema="ok"; fan_saw=0; fhlen=0; last_ts=0
-  f_last_h=-1; f_last_4h=-1
-  shlen=0; s_last_h=-1; s_last_4h=-1
+  shlen=0
+  boots=""; bsep=""; gaps=""; gsep=""
+  up_ts=0; up_boot=0
   n_parts=split(reset_str, parts, " ")
   for (p=1; p<=n_parts; p++) {
     if (parts[p]=="") continue
@@ -579,29 +649,27 @@ FILENAME==ff1 && /^#fh1\t/ {
 /^#/ { next }
 
 # ── Fan records ───────────────────────────────────────────────────────────
-# Downsampled on the same buckets as the temperature series so the two charts
-# share an x-axis.
 FILENAME==ff1 || FILENAME==ff2 {
-  ts=$1+0; if (ts==0) next
+  ts=$1+0
+  if (ts==0) next
   if (FILENAME==ff1) fan_saw=1
-  inc=0
-  if      (ts>=r48)  { inc=1 }
-  else if (ts>=r7d)  { b=int(ts/3600);  if(b!=f_last_h)  { f_last_h=b;  inc=1 } }
-  else               { b=int(ts/14400); if(b!=f_last_4h) { f_last_4h=b; inc=1 } }
-  if (!inc) next
-  fhts[fhlen]=ts
-  for(i=0;i<fn;i++) fhval[fhlen,i]=$(i+2)
-  fhlen++
+  if (!usable(ts, "f")) next
+  if (new_point(ts, "f")) {
+    fhts[fhlen]=ts
+    for(i=0;i<fn;i++) fhval[fhlen,i]=$(i+2)
+    fhlen++
+  } else {
+    for(i=0;i<fn;i++) if ($(i+2)+0 > fhval[fhlen-1,i]+0) fhval[fhlen-1,i]=$(i+2)
+  }
   next
 }
 
 # ── System records: CPU % and the two memory figures ──────────────────────
-# Downsampled on the same buckets as everything else so all the charts share
-# one x-axis. -1 is the sentinel for "not available", which is a real state on
-# the first sample after a reboot: the CPU delta has nothing to subtract from
-# yet.
+# -1 is the sentinel for "not available", which is a real state on the first
+# sample after a reboot: the CPU delta has nothing to subtract from yet.
 FILENAME==sf1 || FILENAME==sf2 {
-  ts=$1+0; if (ts==0) next
+  ts=$1+0
+  if (!usable(ts, "s")) next
 
   # Min, max and today average, over EVERY row rather than the downsampled
   # ones — the same order the temperature block uses, and for the same reason:
@@ -624,27 +692,37 @@ FILENAME==sf1 || FILENAME==sf2 {
     if (!(j in s_max) || sv>s_max[j]) { s_max[j]=sv; s_max_ts[j]=ts }
   }
 
-  inc=0
-  if      (ts>=r48)  { inc=1 }
-  else if (ts>=r7d)  { b=int(ts/3600);  if(b!=s_last_h)  { s_last_h=b;  inc=1 } }
-  else               { b=int(ts/14400); if(b!=s_last_4h) { s_last_4h=b; inc=1 } }
-  if (!inc) next
-  shts[shlen]=ts
-  shc[shlen]=$2
-  shm[shlen]=$3
-  shk[shlen]=$4
-  shlen++
+  if (new_point(ts, "s")) {
+    shts[shlen]=ts
+    shc[shlen]=$2; shm[shlen]=$3; shk[shlen]=$4
+    shlen++
+  } else {
+    if ($2+0 > shc[shlen-1]+0) shc[shlen-1]=$2
+    if ($3+0 > shm[shlen-1]+0) shm[shlen-1]=$3
+    if ($4+0 > shk[shlen-1]+0) shk[shlen-1]=$4
+  }
   next
 }
 
 # ── Uptime records (exact path match, not a substring test) ───────────────
+#
+# Reboots are found here, from every row, because the page only gets the
+# thinned series. (time - uptime) is the moment the router came up. When that
+# moves AND lies after the previous row, the router restarted in between.
+#
+# Waiting for the uptime to drop instead, as the page used to, misses a router
+# that ran 5 minutes, restarted, and had been up 13 minutes when the next row
+# was written: 13 is more than 5. A crash loop looked like a healthy router.
 FILENAME==uf1 || FILENAME==uf2 {
-  ts=$1+0; if (ts==0) next
-  inc=0
-  if      (ts>=r48)  { inc=1 }
-  else if (ts>=r7d)  { b=int(ts/3600);  if(b!=u_last_bkt_h)  { u_last_bkt_h=b;  inc=1 } }
-  else               { b=int(ts/14400); if(b!=u_last_bkt_4h) { u_last_bkt_4h=b; inc=1 } }
-  if (!inc) next
+  ts=$1+0
+  if (!usable(ts, "u")) next
+  boot=ts-$2
+  if (up_ts>0 && boot-up_boot>120 && boot>up_ts-120) {
+    boots=boots bsep boot; bsep=","
+  }
+  up_ts=ts; up_boot=boot
+
+  if (!new_point(ts, "u")) next
   if (!u_first) uj=uj ","
   uj=uj sprintf("{\"ts\":%d,\"u\":%d}", ts, $2+0)
   u_first=0
@@ -655,10 +733,18 @@ FILENAME==uf1 || FILENAME==uf2 {
 {
   ts=$1+0
   if (ts==0) next
-  trows++
   if (FILENAME==buffile) buf_rows++
   if (FILENAME==tf1) saw_flash_row=1
-  if (ts > last_ts) last_ts = ts
+  if (!usable(ts, "t")) next
+  trows++
+
+  # The page breaks its lines at an outage instead of drawing across it. Found
+  # here for the same reason as the reboots, and good for every series, since
+  # one run of the collector writes them all.
+  if (outage["t"]) {
+    gaps=gaps gsep "[" last_ts "," ts "]"; gsep=","
+  }
+  last_ts=ts
 
   for (i=0; i<n; i++) {
     v=$(i+2)+0
@@ -669,17 +755,19 @@ FILENAME==uf1 || FILENAME==uf2 {
     if (!(i in maxv) || v>maxv[i]) { maxv[i]=v; maxts[i]=ts }
   }
 
-  inc=0
-  if      (ts>=r48)  { inc=1 }
-  else if (ts>=r7d)  { b=int(ts/3600);  if(b!=last_bkt_h)  { last_bkt_h=b;  inc=1 } }
-  else               { b=int(ts/14400); if(b!=last_bkt_4h) { last_bkt_4h=b; inc=1 } }
-  if (inc) { hts[hlen]=ts; for(i=0;i<n;i++) hval[hlen,i]=$(i+2)+0; hlen++ }
+  if (new_point(ts, "t")) {
+    hts[hlen]=ts
+    for(i=0;i<n;i++) hval[hlen,i]=$(i+2)+0
+    hlen++
+  } else {
+    for(i=0;i<n;i++) if ($(i+2)+0 > hval[hlen-1,i]) hval[hlen-1,i]=$(i+2)+0
+  }
 }
 
 END {
   # A flash file with no rows at all has no layout to disagree about.
   if (schema=="legacy" && !saw_flash_row) schema="ok"
-  printf "\"uptime\":[%s]", uj
+  printf "\"uptime\":[%s],\"reboots\":[%s],\"gaps\":[%s]", uj, boots, gaps
   printf ",\"min\":["
   for(i=0;i<n;i++){if(i>0)printf","; printf "%s",(i in minv?minv[i]:"null")}
   printf "],\"max\":["
@@ -758,7 +846,7 @@ fi
 # JSON, which the page reports as a parse failure with nothing to act on.
 # Emit a well-formed payload that names the problem instead.
 if [ -z "$BODY" ]; then
-  BODY='"min":[],"max":[],"min_ts":[],"max_ts":[],"avg_today":[],"history":[],"uptime":[],"fan_history":[],"sys_history":[],"sys_min":[],"sys_max":[],"sys_min_ts":[],"sys_max_ts":[],"sys_avg_today":[],"fan_schema":"unreadable","buf_rows":0,"total_rows":0,"schema":"unreadable"'
+  BODY='"min":[],"max":[],"min_ts":[],"max_ts":[],"avg_today":[],"history":[],"uptime":[],"reboots":[],"gaps":[],"fan_history":[],"sys_history":[],"sys_min":[],"sys_max":[],"sys_min_ts":[],"sys_max_ts":[],"sys_avg_today":[],"fan_schema":"unreadable","buf_rows":0,"total_rows":0,"schema":"unreadable"'
 fi
 
 # "now" is the ROUTER's clock. The page needs it to judge sample freshness:

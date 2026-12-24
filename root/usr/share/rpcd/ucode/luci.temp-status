@@ -14,7 +14,7 @@
 //   getStatus       (read)  sensor names + current readings + configured thresholds
 //   getFan          (read)  fan RPM, pwm, override mode and remaining time
 //   getSetpoints    (read)  GL.iNet gl_fan setpoints, or supported:false
-//   getEvents       (read)  threshold crossings and fan stalls, from syslog
+//   getEvents       (read)  threshold crossings, fan stalls and other events
 //   flush           (write) commit the RAM buffer to flash
 //   reset           (write) clear one sensor's min/max records
 //   resetSys        (write) clear one CPU/memory column's min/max records
@@ -23,11 +23,13 @@
 //   setSetpoints    (write) new minimum/maximum thermal setpoints
 //   resetSetpoints  (write) restore the firmware's factory setpoints
 //   resetHistory    (write) start a fresh series — rollup only, or everything
+//   restoreBackup   (write) merge an uploaded backup back in
 //
 // ucode is only available from OpenWrt 22.03 onward. On 21.02 this file is
-// never loaded, no methods exist, and the frontend falls back to the CGI.
+// never loaded, and the frontend uses the shell plugin luci.temp-history,
+// which offers the same methods except getStatus.
 
-import { readfile, writefile, popen } from 'fs';
+import { readfile, writefile, popen, stat, unlink } from 'fs';
 import { cursor } from 'uci';
 
 const DATA_DIR     = '/root/website';
@@ -43,6 +45,9 @@ const SETP_SCRIPT  = '/usr/libexec/temp-history/glfan-setpoints.sh';
 const DEV_SCRIPT   = '/usr/libexec/temp-history/device-info.sh';
 const EVT_SCRIPT   = '/usr/libexec/temp-history/events.sh';
 const RST_SCRIPT   = '/usr/libexec/temp-history/reset-history.sh';
+const BAK_SCRIPT   = '/usr/libexec/temp-history/backup.sh';
+// Where the page uploads a backup to. The ACL allows that one path.
+const BAK_UPLOAD   = '/tmp/temp-history-restore.tar.gz';
 
 const DEFAULT_WARN = 65;
 const DEFAULT_CRIT = 80;
@@ -165,7 +170,9 @@ function cpuNow() {
 	if (dt <= 0 || di < 0) return null;
 	let busy = dt - di;
 	if (busy < 0) busy = 0;
-	return (int(busy * 1000 / dt + 0.5)) / 10.0;
+	// 1000.0, not 1000: a division of two integers drops the remainder before
+	// the rounding ever sees it, and the figure came out up to 0.1 low.
+	return (int(busy * 1000.0 / dt + 0.5)) / 10.0;
 }
 
 function memNow() {
@@ -190,8 +197,8 @@ function memNow() {
 	if (ma == 0) ma = mf + mb + mc;
 	if (ma > mt) ma = mt;
 	return {
-		mem:        (int((mt - ma) * 1000 / mt + 0.5)) / 10.0,
-		mem_cached: (int((mt - mf) * 1000 / mt + 0.5)) / 10.0
+		mem:        (int((mt - ma) * 1000.0 / mt + 0.5)) / 10.0,
+		mem_cached: (int((mt - mf) * 1000.0 / mt + 0.5)) / 10.0
 	};
 }
 
@@ -308,10 +315,9 @@ function getDevice() {
 	return run_json(DEV_SCRIPT, 'device-info');
 }
 
-// The collector has always logged threshold crossings and fan stalls with
-// `logger -t temp-history`, where nobody would ever see them. This reads them
-// back for the Events panel. Read-only, and NOT mirrored onto the CGI: the
-// system log is the one file on a router where unrelated daemons write
+// Threshold crossings, fan stalls and whatever else the package recorded, for
+// the Events panel. Read-only, and NOT mirrored onto the CGI: part of it comes
+// from the system log, the one place on a router where unrelated daemons write
 // unpredictable text, and /www/cgi-bin is unauthenticated by construction.
 function getEvents(request) {
 	let n = num(request?.args ? request.args.limit : null, 60);
@@ -334,6 +340,19 @@ function resetHistory(request) {
 	if (!readfile(RST_SCRIPT))
 		return { status: 'error', error: 'reset helper missing' };
 	return run_json(RST_SCRIPT + ' ' + scope, 'reset helper');
+}
+
+// Merges the backup the page has just uploaded. Downloading one needs no
+// method: LuCI runs `backup.sh create` directly and hands over its output.
+// The upload is removed whatever came of it.
+function restoreBackup() {
+	if (!stat(BAK_SCRIPT))
+		return { status: 'error', error: 'backup helper missing' };
+	if (!stat(BAK_UPLOAD))
+		return { status: 'error', error: 'no backup has been uploaded' };
+	let r = run_json(BAK_SCRIPT + ' restore ' + BAK_UPLOAD, 'backup helper');
+	unlink(BAK_UPLOAD);
+	return r;
 }
 
 function doFlush() {
@@ -450,6 +469,9 @@ const methods = {
 	resetSys: {
 		args: { col: 0 },
 		call: resetSys
+	},
+	restoreBackup: {
+		call: restoreBackup
 	}
 };
 

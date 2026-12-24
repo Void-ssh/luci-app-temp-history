@@ -1,0 +1,6 @@
+# Kept across a firmware upgrade with "keep settings" ticked. The package has
+# to be installed again afterwards, and then carries on from these.
+# Press "Flush to Flash" first: readings still in RAM are not in these files.
+/root/website/*.tsv
+/root/website/*.conf
+/etc/config/temp_history

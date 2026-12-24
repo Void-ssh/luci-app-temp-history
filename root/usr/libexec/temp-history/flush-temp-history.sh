@@ -1,12 +1,16 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Void
-# flush-temp-history.sh
+# flush-temp-history.sh [redate]
 # Commits the RAM buffers to permanent storage in /root/website.
 #
-# Called by the nightly cron job (01:05), by the ubus methods
-# luci.temp-status.flush and luci.temp-history.flush, and — only where ubus
-# is unavailable — by get-temp-history.cgi?flush=1.
+# Called by the nightly cron job (01:05), by /etc/init.d/temp-history when the
+# router shuts down or reboots, by the ubus methods luci.temp-status.flush and
+# luci.temp-history.flush, and — only where ubus is unavailable — by
+# get-temp-history.cgi?flush=1.
+#
+# `redate` only corrects the dates of the rows still in RAM after the clock
+# was set, and writes nothing to flash. The collector asks for it.
 #
 # DESIGN NOTES
 #
@@ -26,11 +30,18 @@
 #     "truncate". Rename is atomic within /tmp. Measured before the fix: 19
 #     rows lost in 1500.
 #
-#   • An mkdir-based lock stops a manual flush overlapping the nightly cron.
+#   • LITTLE FLASH WEAR. A normal night only ever appends. Trimming means
+#     rewriting a whole file, so it waits until a series is a quarter over its
+#     limit: with 30 days kept that is about every 8 days instead of every
+#     night. Everything intermediate is built in RAM. Before this, storing 9 KB
+#     of new readings wrote 519 KB, every night.
 #
-#   • Both series share one implementation: prepare_series() and flush_one()
-#     take their file, tag and layout as parameters rather than reading
-#     globals.
+#   • NOTHING HALF WRITTEN. A file that has to be replaced is written next to
+#     the original, forced out to the flash chip with fsync, and only then
+#     renamed over it. Without the fsync a power cut at the wrong moment can
+#     leave the new name pointing at an empty file.
+#
+#   • An mkdir-based lock stops a manual flush overlapping the nightly cron.
 #
 #   • No CGI headers are emitted here; the caller owns those.
 
@@ -42,16 +53,24 @@ FAN_MAP="$DATA_DIR/fan-sensors.conf"
 FAN_FILE="$DATA_DIR/fan-history.tsv"
 # Never trimmed, by design — see roll_daily().
 DAILY_FILE="$DATA_DIR/temp-daily.tsv"
-BUF_FILE="/tmp/temp-history-buf.log"
-UPTIME_BUF="/tmp/uptime-history-buf.log"
-FAN_BUF="/tmp/fan-history-buf.log"
 # CPU and memory. Fixed three columns that never depend on the hardware, so
 # unlike the sensor and fan series this one needs no schema header and can
 # never rotate: there is nothing about it that a changed router could
 # invalidate.
 SYS_FILE="$DATA_DIR/sys-history.tsv"
+EVENT_FILE="$DATA_DIR/events.tsv"
+BUF_FILE="/tmp/temp-history-buf.log"
+UPTIME_BUF="/tmp/uptime-history-buf.log"
+FAN_BUF="/tmp/fan-history-buf.log"
 SYS_BUF="/tmp/sys-history-buf.log"
+EVENT_BUF="/tmp/temp-history-events.log"
+CLOCK_STATE="/tmp/temp-history-clock.state"
 LOCK_DIR="/tmp/temp-history-flush.lock"
+WORK="/tmp/temp-history-flush.$$"       # intermediate files, never on flash
+UPTIME_SRC="/proc/uptime"
+LOG_EVENT="/usr/libexec/temp-history/log-event.sh"
+
+MAX_EVENTS=500
 
 # ── stdout is reserved for the result ──────────────────────────────────────
 # The callers parse this script's ENTIRE stdout as one JSON object: the ucode
@@ -67,13 +86,15 @@ LOCK_DIR="/tmp/temp-history-flush.lock"
 # construction rather than by review.
 #
 # Command substitution is unaffected — $(...) redirects fd 1 for its own
-# subshell, so map_paths, flush_one and the rest still capture normally.
+# subshell, so map_paths and the rest still capture normally.
 exec 3>&1 1>&2
 
 TAB="	"  # literal tab
 
 TEMP_TAG="#th1"
 FAN_TAG="#fh1"
+EVENT_TAG="#ev1"
+DAILY_HDR="#tdh2${TAB}day${TAB}sensor${TAB}name${TAB}min${TAB}max${TAB}mean${TAB}n"
 
 MAX_ROWS=$(uci -q get temp_history.main.max_rows 2>/dev/null)
 case "$MAX_ROWS" in ''|*[!0-9]*) MAX_ROWS=2880 ;; esac
@@ -85,7 +106,11 @@ FLUSHED_TEMP=0
 FLUSHED_UPTIME=0
 FLUSHED_SYS=0
 FLUSHED_FAN=0
+FLUSHED_EVENTS=0
+DAILY_ROWS=0
 ROTATED=""
+FAILED=""
+TOUCHED=""
 
 # ── Lock ───────────────────────────────────────────────────────────────────
 # A stale lock (killed mid-flush) would otherwise wedge the flush forever, so
@@ -102,7 +127,93 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
     exit 0
   fi
 fi
-trap 'rmdir "$LOCK_DIR" 2>/dev/null' EXIT INT TERM HUP
+trap 'rm -rf "$WORK"; rmdir "$LOCK_DIR" 2>/dev/null' EXIT
+trap 'exit 1' INT TERM HUP
+mkdir -p "$WORK"
+
+event() {  # event <level> <message>
+  if [ -f "$LOG_EVENT" ]; then
+    sh "$LOG_EVENT" "$1" "$2"
+  else
+    logger -t temp-history -p "daemon.$1" "$2"
+  fi
+}
+
+lines() {  # lines <file> -> number of lines, 0 if it is not there
+  [ -f "$1" ] || { printf '0'; return 0; }
+  set -- $(wc -l < "$1" 2>/dev/null)
+  printf '%s' "${1:-0}"
+}
+
+# Out of the page cache and onto the chip.
+durable() {
+  [ $# -gt 0 ] || return 0
+  fsync "$@" 2>/dev/null || sync
+}
+
+# replace <new content> <destination>: all of it, or none of it.
+replace() {
+  if cat "$1" > "$2.tmp" 2>/dev/null; then
+    durable "$2.tmp"
+    mv "$2.tmp" "$2" && return 0
+  fi
+  rm -f "$2.tmp"
+  FAILED="$2"
+  return 1
+}
+
+# ── The clock ──────────────────────────────────────────────────────────────
+# Most of these routers have no battery clock. They wake up at the newest date
+# they can find on flash and jump to the right one when NTP answers. Rows
+# recorded in between carry a date in the past.
+#
+# The uptime does not jump, so (epoch - uptime) says by how much the clock was
+# wrong, and the rows still in RAM can be put right. /tmp starts empty at
+# every boot and each correction covers everything in it, so all the rows in
+# the buffers always share one clock.
+NOW=$(date +%s)
+UP=""
+read -r UP _ 2>/dev/null < "$UPTIME_SRC"
+UP="${UP%%.*}"
+case "$UP" in ''|*[!0-9]*) UP=0 ;; esac
+
+redate_buffers() {
+  _ct=""; _cu=""
+  read -r _ct _cu _ 2>/dev/null < "$CLOCK_STATE" || return 0
+  case "$_ct:$_cu" in :*|*:|*[!0-9:]*) return 0 ;; esac
+  _step=$(( (NOW - UP) - (_ct - _cu) ))
+  [ "$_step" -gt 120 ] || [ "$_step" -lt -120 ] || return 0
+
+  for _rb in "$BUF_FILE" "$UPTIME_BUF" "$FAN_BUF" "$SYS_BUF" "$EVENT_BUF"; do
+    [ -s "$_rb" ] || continue
+    awk -v d="$_step" 'BEGIN { FS = "\t"; OFS = "\t" } { $1 = $1 + d; print }' \
+      "$_rb" > "$WORK/redated" 2>/dev/null &&
+      [ "$(lines "$WORK/redated")" = "$(lines "$_rb")" ] &&
+      cat "$WORK/redated" > "$_rb.new" && mv "$_rb.new" "$_rb"
+  done
+  printf '%s %s\n' "$NOW" "$UP" > "$CLOCK_STATE"
+  logger -t temp-history -p daemon.notice \
+    "the clock moved by $_step s — corrected the readings not yet on flash"
+}
+redate_buffers
+
+if [ "$1" = "redate" ]; then
+  printf '{"status":"ok","redated":true}\n' >&3
+  exit 0
+fi
+
+# Still behind the newest row on flash: the clock has not been set since boot,
+# and these rows would go into the file days before the ones already in it.
+# They stay in RAM until it has been. After six hours it evidently is not
+# going to be, and a strange date is better than a full /tmp.
+_last=""
+[ -s "$HISTORY_FILE" ] && _last=$(tail -n 1 "$HISTORY_FILE" 2>/dev/null)
+_last="${_last%%"$TAB"*}"
+case "$_last" in ''|*[!0-9]*) _last=0 ;; esac
+if [ "$_last" -gt "$(( NOW + 60 ))" ] && [ "$UP" -lt 21600 ]; then
+  printf '{"status":"clock","error":"the router clock has not been set since it started","flushed_temp":0,"flushed_uptime":0}\n' >&3
+  exit 0
+fi
 
 # ── Column layout of a map file, as a tab-joined path list ────────────────
 map_paths() {  # map_paths <map-file>
@@ -115,12 +226,17 @@ map_count() {  # map_count <map-file>
   [ -f "$1" ] || { printf '0'; return 0; }
   awk 'BEGIN{FS="\t";n=0} /^#/{next} NF>=1 && $1!="" {n++} END{print n+0}' "$1"
 }
+# Names, for the daily rollup: a row saying "sensor 3" ages far worse than one
+# saying "CPU Temp", and that file outlives every other in the package.
+map_names() {  # map_names <map-file>
+  [ -f "$1" ] || return 0
+  awk 'BEGIN{FS="\t";sep=""} /^#/{next} NF>=2 {printf "%s%s", sep, $2; sep="\t"}' "$1" 2>/dev/null
+}
 
 TEMP_PATHS=$(map_paths "$SENSOR_MAP"); TEMP_COUNT=$(map_count "$SENSOR_MAP")
-# Names, for the daily rollup: a row saying "sensor 3" ages far worse than one
-# saying "CPU Temp", and this file outlives every other in the package.
-TEMP_NAMES=$(awk 'BEGIN{FS="\t";sep=""} /^#/{next} NF>=2 {printf "%s%s", sep, $2; sep="\t"}' "$SENSOR_MAP" 2>/dev/null)
+TEMP_NAMES=$(map_names "$SENSOR_MAP")
 FAN_PATHS=$(map_paths "$FAN_MAP");     FAN_COUNT=$(map_count "$FAN_MAP")
+FAN_NAMES=$(map_names "$FAN_MAP")
 case "$TEMP_COUNT" in ''|*[!0-9]*) TEMP_COUNT=0 ;; esac
 case "$FAN_COUNT"  in ''|*[!0-9]*) FAN_COUNT=0  ;; esac
 
@@ -164,7 +280,7 @@ prepare_series() {
     {
       printf '%s\t%s\n' "$_ps_tag" "$_ps_paths"
       cat "$_ps_f"
-    } > "${_ps_f}.mig" && mv "${_ps_f}.mig" "$_ps_f"
+    } > "$WORK/migrated" && replace "$WORK/migrated" "$_ps_f"
     logger -t temp-history -p daemon.notice \
       "migrated $_ps_f to schema $_ps_tag ($_ps_n $_ps_label)"
   else
@@ -179,181 +295,268 @@ rotate_series() {  # rotate_series <file> <tag> <paths> <reason>
   mv "$_rs_f" "$_rot" 2>/dev/null
   printf '%s\t%s\n' "$_rs_tag" "$_rs_paths" > "$_rs_f"
   ROTATED="$_rot"
-  logger -t temp-history -p daemon.warning \
-    "$_rs_why — previous data kept as $_rot, started a fresh series"
+  event warning "$_rs_why — previous data kept as $_rot, started a fresh series"
 }
 
-# ── flush_one <buffer> <destination> <has_header> ─────────────────────────
-# Echoes the number of rows committed. Renames the buffer aside before
-# reading it so the collector can never lose an append to the truncate.
-flush_one() {
-  _fb="$1"; _fd="$2"; _fh="$3"; _fp="${1}.flushing"
-  _fn=0
+# ── commit_buffer <buffer> <destination> <columns> ────────────────────────
+# Appends the buffer to its file and leaves the number of rows in COMMITTED.
+# <columns> is how many fields a row must have, 0 for any: the sensor map may
+# have been replaced since the oldest row in RAM was written, and a row from
+# the old layout must not end up under the new header.
+COMMITTED=0
+commit_buffer() {
+  _cb="$1"; _cd="$2"; _cc="$3"; _cp="$1.flushing"
+  COMMITTED=0
 
-  # Recover a .flushing file left behind by an interrupted previous run
-  # before creating a new one, otherwise the mv below would discard it.
-  if [ -s "$_fp" ]; then
-    cat "$_fp" >> "$_fd" && : > "$_fp"
-  fi
-
-  if [ -s "$_fb" ]; then
-    mv "$_fb" "$_fp" 2>/dev/null || { printf '0'; return; }
-    set -- $(wc -l < "$_fp" 2>/dev/null)
-    _fn=${1:-0}
-    cat "$_fp" >> "$_fd"
-  fi
-  rm -f "$_fp"
-
-  if [ -s "$_fd" ]; then
-    set -- $(wc -l < "$_fd" 2>/dev/null)
-    _total=${1:-0}
-    _data=$_total
-    [ "$_fh" = "1" ] && _data=$(( _total - 1 ))
-    if [ "$_data" -gt "$MAX_ROWS" ]; then
-      if [ "$_fh" = "1" ]; then
-        # Keep the schema header; trim only the data rows beneath it.
-        {
-          head -n 1 "$_fd"
-          tail -n +2 "$_fd" | tail -n "$MAX_ROWS"
-        } > "${_fd}.tmp" && mv "${_fd}.tmp" "$_fd"
-      else
-        tail -n "$MAX_ROWS" "$_fd" > "${_fd}.tmp" && mv "${_fd}.tmp" "$_fd"
-      fi
+  # A .flushing file is left behind when a previous run was interrupted. It
+  # goes first, so the order is kept.
+  if [ -s "$_cb" ]; then
+    if [ -s "$_cp" ]; then
+      mv "$_cb" "$_cb.$$" 2>/dev/null && cat "$_cb.$$" >> "$_cp" && rm -f "$_cb.$$"
+    else
+      mv "$_cb" "$_cp" 2>/dev/null
     fi
   fi
+  [ -s "$_cp" ] || { rm -f "$_cp"; return 0; }
 
-  printf '%s' "$_fn"
+  if [ "$_cc" -gt 0 ]; then
+    awk -F'\t' -v n="$_cc" 'NF == n' "$_cp" > "$WORK/rows" 2>/dev/null
+  else
+    cat "$_cp" > "$WORK/rows"
+  fi
+  _cn=$(lines "$WORK/rows"); _all=$(lines "$_cp")
+  [ "$_cn" -lt "$_all" ] && \
+    event warning "$(( _all - _cn )) buffered rows did not fit the current columns of $_cd and were left out"
+
+  if [ "$_cn" -gt 0 ]; then
+    # An append cut short by a power failure leaves the file without a final
+    # newline, and the next row would then be glued onto the broken one.
+    [ -s "$_cd" ] && [ -n "$(tail -c 1 "$_cd" 2>/dev/null)" ] && echo >> "$_cd"
+    if ! cat "$WORK/rows" >> "$_cd" 2>/dev/null; then
+      # Back into the buffer, where the page still shows them and the next
+      # flush tries again.
+      { cat "$_cp"; if [ -f "$_cb" ]; then cat "$_cb"; fi; } > "$_cb.back" &&
+        mv "$_cb.back" "$_cb" && rm -f "$_cp"
+      FAILED="$_cd"
+      return 1
+    fi
+    TOUCHED="$TOUCHED $_cd"
+  fi
+  rm -f "$_cp"
+  COMMITTED="$_cn"
+  return 0
+}
+
+# ── trim_series <file> <rows to keep> ─────────────────────────────────────
+trim_series() {
+  [ -s "$1" ] || return 0
+  _tn=$(lines "$1"); _tf=""
+  read -r _tf 2>/dev/null < "$1"
+  case "$_tf" in '#'*) _tn=$(( _tn - 1 )) ;; *) _tf="" ;; esac
+  [ "$_tn" -gt "$(( $2 + $2 / 4 ))" ] || return 0
+  {
+    [ -n "$_tf" ] && printf '%s\n' "$_tf"
+    tail -n "$2" "$1"
+  } > "$WORK/trimmed" && replace "$WORK/trimmed" "$1"
 }
 
 prepare_series "$HISTORY_FILE" "$TEMP_TAG" "$TEMP_PATHS" "$TEMP_COUNT" "sensors"
 [ "$FAN_COUNT" -gt 0 ] && \
   prepare_series "$FAN_FILE" "$FAN_TAG" "$FAN_PATHS" "$FAN_COUNT" "fans"
 
-FLUSHED_TEMP=$(flush_one "$BUF_FILE" "$HISTORY_FILE" 1)
-FLUSHED_UPTIME=$(flush_one "$UPTIME_BUF" "$UPTIME_FILE" 0)
-FLUSHED_SYS=$(flush_one "$SYS_BUF" "$SYS_FILE" 0)
-# Only touches flash when there is actually something to write, so a fanless
-# router never creates fan-history.tsv at all.
-if [ -s "$FAN_BUF" ] || [ -s "$FAN_FILE" ]; then
-  FLUSHED_FAN=$(flush_one "$FAN_BUF" "$FAN_FILE" 1)
-fi
+_tc=0; [ "$TEMP_COUNT" -gt 0 ] && _tc=$(( TEMP_COUNT + 1 ))
+_fc=0; [ "$FAN_COUNT"  -gt 0 ] && _fc=$(( FAN_COUNT + 1 ))
+commit_buffer "$BUF_FILE"   "$HISTORY_FILE" "$_tc"; FLUSHED_TEMP=$COMMITTED
+commit_buffer "$UPTIME_BUF" "$UPTIME_FILE"  2;      FLUSHED_UPTIME=$COMMITTED
+commit_buffer "$SYS_BUF"    "$SYS_FILE"     4;      FLUSHED_SYS=$COMMITTED
+# With nothing buffered this touches no file at all, so a fanless router never
+# has a fan-history.tsv.
+commit_buffer "$FAN_BUF"    "$FAN_FILE"     "$_fc"; FLUSHED_FAN=$COMMITTED
 
 # ── Daily rollup ────────────────────────────────────────────────────
 # max_rows caps the 15-minute series at 30 days, so everything older is gone
 # for good — which makes the one question this data is really good for
 # unanswerable: is this router running hotter than it did six months ago?
 #
-# One row per sensor per day, min/max/mean, appended to a file that is NEVER
-# trimmed. Five sensors is ~1800 rows a year, tens of kilobytes.
+# One row per sensor per day, min/max/mean, in a file that is NEVER trimmed.
+# Fans, CPU and memory have rows of their own: on a fan-cooled router the fan
+# holds the temperature, so a clogged heatsink shows up as rising rpm long
+# before it shows up as rising degrees. The last column is how many samples
+# the row was made from (96 is a complete day), so a day the router was mostly
+# off can be told apart. About half a kilobyte a day.
 #
-# Long format (day, sensor index, name, min, max, mean) rather than a wide
-# row per day, because the sensor set can change: a wide layout would need
-# the same rotate-on-change machinery as the main series, and a changed
-# sensor set would orphan every historical column. In long format a new
-# sensor is simply new rows.
+# FORMAT:  day  key  name  min  max  mean  n
+#   key    1..N  temperature sensor, by position in temp-sensors.conf
+#          f1..  fan, by position in fan-sensors.conf
+#          cpu   CPU %       mem  RAM %       memc  RAM including cache %
+#
+# Long format rather than a wide row per day, because the sensor set can
+# change: a wide layout would need the same rotate-on-change machinery as the
+# main series, and a changed sensor set would orphan every historical column.
+# In long format a new sensor is simply new rows. Rows written before 1.2.0
+# have no seventh column and stay exactly as they are.
 #
 # TODAY IS DELIBERATELY EXCLUDED. Its average is not yet an average of
 # anything, and rewriting the same day's row on every manual flush would be a
 # flash write per flush for a number that keeps changing.
+#
+# Days already recorded are never recomputed: the rows behind them may since
+# have been trimmed away, and the range would silently narrow.
 roll_daily() {
-  [ -s "$HISTORY_FILE" ] || return 0
+  set --
+  [ -s "$HISTORY_FILE" ] && set -- "$@" kind=t "$HISTORY_FILE"
+  [ -s "$FAN_FILE" ]     && set -- "$@" kind=f "$FAN_FILE"
+  [ -s "$SYS_FILE" ]     && set -- "$@" kind=s "$SYS_FILE"
+  [ $# -gt 0 ] || return 0
 
-  _rd_tmp="$DATA_DIR/temp-daily.tsv.tmp"
-  _rd_today=$(date '+%Y-%m-%d')
-
-  # One awk pass over the history and the existing rollup. Days already
-  # recorded are kept as they are: history rows for them may since have been
-  # trimmed away, so recomputing would silently narrow their range.
-  awk -F'\t' -v names="$TEMP_NAMES" -v today="$_rd_today" \
-      -v daily="$DAILY_FILE" 'BEGIN {
-    nn = split(names, nm, "\t")
+  : > "$WORK/daily.new"
+  _rd=$(awk -v tnames="$TEMP_NAMES" -v fnames="$FAN_NAMES" \
+            -v today="$(date '+%Y-%m-%d')" -v daily="$DAILY_FILE" \
+            -v rows="$WORK/daily.new" '
+  BEGIN {
+    FS = "\t"
+    nt = split(tnames, tn, "\t")
+    nf = split(fnames, fn, "\t")
+    sk[1] = "cpu"; sk[2] = "mem"; sk[3] = "memc"
+    sn[1] = "CPU Usage"; sn[2] = "RAM Used"; sn[3] = "RAM + Cache"
+    newest = ""; old_format = 0
     while ((getline line < daily) > 0) {
-      if (substr(line, 1, 1) == "#") { hdr = line; continue }
+      if (substr(line, 1, 1) == "#") {
+        if (substr(line, 1, 5) != "#tdh2") old_format = 1
+        continue
+      }
       split(line, f, "\t")
       seen[f[1] "\t" f[2]] = 1
-      keep[++nk] = line
+      if (f[1] "" > newest "") newest = f[1]
     }
     close(daily)
   }
   /^#/ { next }
+  $1 + 0 <= 0 { next }
   {
     day = strftime("%Y-%m-%d", $1 + 0)
     if (day == today) next
     for (i = 2; i <= NF; i++) {
-      si = i - 1
+      if ($i == "") continue
       v = $i + 0
-      if (v <= 0) continue           # 0.0 means unreadable, not cold
-      k = day "\t" si
-      if (!(k in cnt) || v < mn[k]) mn[k] = v
-      if (!(k in cnt) || v > mx[k]) mx[k] = v
+      # 0.0 degrees means unreadable, not cold. For the others only a negative
+      # number means that: 0 rpm is a stopped fan and 0 % an idle CPU.
+      if (kind == "t") { if (v <= 0) continue } else if (v < 0) continue
+      c = i - 1
+      if (kind == "t")      key = c ""
+      else if (kind == "f") key = "f" c
+      else                  key = sk[c]
+      if (key == "") continue
+      k = day "\t" key
+      if (k in seen) continue
+      if (!(k in cnt)) {
+        if (kind == "t")      name[k] = (c <= nt) ? tn[c] : "sensor " c
+        else if (kind == "f") name[k] = (c <= nf) ? fn[c] : "fan " c
+        else                  name[k] = sn[c]
+        unit[k] = kind
+        mn[k] = v; mx[k] = v
+      }
+      if (v < mn[k]) mn[k] = v
+      if (v > mx[k]) mx[k] = v
       sum[k] += v; cnt[k]++
     }
   }
   END {
-    out = ""
+    n = 0; backfill = 0
     for (k in cnt) {
-      if (k in seen) continue        # already recorded; never rewritten
       split(k, kf, "\t")
-      out = out sprintf("%s\t%s\t%s\t%.1f\t%.1f\t%.1f\n",
-                        kf[1], kf[2], (kf[2]+0 <= nn ? nm[kf[2]+0] : "sensor " kf[2]),
-                        mn[k], mx[k], sum[k]/cnt[k])
-      n_new++
+      fmt = (unit[k] == "f") ? "%s\t%s\t%s\t%d\t%d\t%.0f\t%d\n" : "%s\t%s\t%s\t%.1f\t%.1f\t%.1f\t%d\n"
+      printf fmt, kf[1], kf[2], name[k], mn[k], mx[k], sum[k] / cnt[k], cnt[k] > rows
+      if (kf[1] "" <= newest "") backfill = 1
+      n++
     }
-    if (n_new == 0) { print "NONE"; exit }
-    print "#tdh1\tday\tsensor\tname\tmin\tmax\tmean"
-    for (i = 1; i <= nk; i++) print keep[i]
-    printf "%s", out
-  }' "$HISTORY_FILE" > "$_rd_tmp" 2>/dev/null
+    close(rows)
+    if (n == 0)                             print "none"
+    else if (newest == "" || old_format || backfill) print "rebuild"
+    else                                    print "append"
+  }' "$@" 2>/dev/null)
 
-  if [ ! -s "$_rd_tmp" ]; then
-    rm -f "$_rd_tmp"; return 0
-  fi
-  if [ "$(head -n 1 "$_rd_tmp")" = "NONE" ]; then
-    rm -f "$_rd_tmp"; return 0
-  fi
+  case "$_rd" in
+    append)
+      # Every new row is for a later day than anything recorded: add them at
+      # the end and leave the rest of the file alone.
+      sort_rows "$WORK/daily.new"
+      [ -n "$(tail -c 1 "$DAILY_FILE" 2>/dev/null)" ] && echo >> "$DAILY_FILE"
+      if cat "$WORK/daily.new" >> "$DAILY_FILE" 2>/dev/null; then
+        TOUCHED="$TOUCHED $DAILY_FILE"
+      else
+        FAILED="$DAILY_FILE"
+      fi
+      ;;
+    rebuild)
+      # First run, or older days to fill in — the first flush after upgrading
+      # adds 30 days of fan and CPU rows. Old and new rows are sorted together
+      # in RAM, and the result replaces the file in one step.
+      {
+        [ -f "$DAILY_FILE" ] && grep -v '^#' "$DAILY_FILE"
+        cat "$WORK/daily.new"
+      } > "$WORK/daily.all"
+      sort_rows "$WORK/daily.all"
+      {
+        printf '%s\n' "$DAILY_HDR"
+        cat "$WORK/daily.all"
+      } > "$WORK/daily.out"
+      replace "$WORK/daily.out" "$DAILY_FILE"
+      ;;
+  esac
 
-  # Sort by day then sensor so the file stays readable by eye and by awk.
-  #
-  # A PLAIN REDIRECT, not `sort -o`. On OpenWrt 25.12 this build of sort
-  # accepts -o, exits 0, and writes the sorted output to STDOUT anyway,
-  # creating no file. The old code took that exit status as success, then
-  # truncated the rollup and filled it from a file that did not exist — so
-  # temp-daily.tsv ended up as a bare header on every flush, and the one file
-  # in this package that is never trimmed accumulated nothing at all.
-  #
-  # The sorted text also rode out on stdout, which is what produced
-  # "unexpected output from flush helper" on an otherwise successful flush.
-  #
-  # Built into a THIRD file and moved into place only once it is known good.
-  # The previous version destroyed the data before it knew the replacement
-  # was usable, which is what turned an unsupported option into data loss.
-  if sort -t"$TAB" -k1,1 -k2,2n "$_rd_tmp" > "$_rd_tmp.s" 2>/dev/null &&
-     [ -s "$_rd_tmp.s" ]; then
-    if { printf '#tdh1\tday\tsensor\tname\tmin\tmax\tmean\n'
-         grep -v '^#' "$_rd_tmp.s"; } > "$_rd_tmp.new" 2>/dev/null &&
-       [ -s "$_rd_tmp.new" ]; then
-      mv "$_rd_tmp.new" "$_rd_tmp"
-    fi
-  fi
-  rm -f "$_rd_tmp.s" "$_rd_tmp.new"
-
-  mv "$_rd_tmp" "$DAILY_FILE"
   DAILY_ROWS=$(grep -vc '^#' "$DAILY_FILE" 2>/dev/null)
   case "$DAILY_ROWS" in ''|*[!0-9]*) DAILY_ROWS=0 ;; esac
 }
 
-DAILY_ROWS=0
+# Sorts a file in place, by whole lines, and only believes the result when no
+# line went missing.
+#
+# WHOLE LINES because OpenWrt builds BusyBox without FEATURE_SORT_BIG. There
+# -k, -t and -o are accepted, exit 0, and do nothing: an earlier version
+# trusted `sort -o`, and replaced this file with an empty one every night.
+# Each row starts with its date, so a plain sort is all that is needed.
+sort_rows() {
+  sort "$1" > "$WORK/sorted" 2>/dev/null
+  if [ "$(lines "$WORK/sorted")" = "$(lines "$1")" ]; then
+    cat "$WORK/sorted" > "$1"
+  fi
+}
+
+# The rollup comes before the trim: with a small max_rows the rows it needs
+# would otherwise be gone by the time it looks.
 roll_daily
 
-case "$FLUSHED_TEMP"   in ''|*[!0-9]*) FLUSHED_TEMP=0   ;; esac
-case "$FLUSHED_UPTIME" in ''|*[!0-9]*) FLUSHED_UPTIME=0 ;; esac
-case "$FLUSHED_FAN"    in ''|*[!0-9]*) FLUSHED_FAN=0    ;; esac
-case "$FLUSHED_SYS"    in ''|*[!0-9]*) FLUSHED_SYS=0    ;; esac
+trim_series "$HISTORY_FILE" "$MAX_ROWS"
+trim_series "$UPTIME_FILE"  "$MAX_ROWS"
+trim_series "$SYS_FILE"     "$MAX_ROWS"
+trim_series "$FAN_FILE"     "$MAX_ROWS"
 
-if [ -n "$ROTATED" ]; then
-  printf '{"status":"ok","flushed_temp":%d,"flushed_uptime":%d,"flushed_fan":%d,"flushed_sys":%d,"daily_rows":%d,"rotated":"%s"}\n' \
-    "$FLUSHED_TEMP" "$FLUSHED_UPTIME" "$FLUSHED_FAN" "$FLUSHED_SYS" "$DAILY_ROWS" "$ROTATED" >&3
-else
-  printf '{"status":"ok","flushed_temp":%d,"flushed_uptime":%d,"flushed_fan":%d,"flushed_sys":%d,"daily_rows":%d}\n' \
-    "$FLUSHED_TEMP" "$FLUSHED_UPTIME" "$FLUSHED_FAN" "$FLUSHED_SYS" "$DAILY_ROWS" >&3
+# ── The event log ─────────────────────────────────────────────────────────
+# Last, so that anything recorded above is in it. Copies named after a process
+# id are events that log-event.sh could not write to flash itself.
+for _le in "$EVENT_BUF".[0-9]*; do
+  [ -f "$_le" ] && cat "$_le" >> "$EVENT_BUF.flushing" && rm -f "$_le"
+done
+if [ -s "$EVENT_BUF" ] || [ -s "$EVENT_BUF.flushing" ]; then
+  [ -s "$EVENT_FILE" ] || printf '%s\tts\tlevel\tmessage\n' "$EVENT_TAG" > "$EVENT_FILE"
+  commit_buffer "$EVENT_BUF" "$EVENT_FILE" 0
+  FLUSHED_EVENTS=$COMMITTED
+  trim_series "$EVENT_FILE" "$MAX_EVENTS"
 fi
+
+# shellcheck disable=SC2086  # a list of our own paths, none with a space
+durable $TOUCHED
+
+if [ -n "$FAILED" ]; then
+  logger -t temp-history -p daemon.err "cannot write $FAILED — is the flash full?"
+  printf '{"status":"error","error":"cannot write %s — is the flash full?"}\n' "$FAILED" >&3
+  exit 0
+fi
+
+_rj=""
+[ -n "$ROTATED" ] && _rj=",\"rotated\":\"$ROTATED\""
+printf '{"status":"ok","flushed_temp":%d,"flushed_uptime":%d,"flushed_fan":%d,"flushed_sys":%d,"flushed_events":%d,"daily_rows":%d%s}\n' \
+  "$FLUSHED_TEMP" "$FLUSHED_UPTIME" "$FLUSHED_FAN" "$FLUSHED_SYS" \
+  "$FLUSHED_EVENTS" "$DAILY_ROWS" "$_rj" >&3
+exit 0

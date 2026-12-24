@@ -35,7 +35,10 @@ FAN_MAP="$DATA_DIR/fan-sensors.conf"
 STATE="/tmp/temp-history-fan.state"     # expiry + requested percent
 SAVED="/tmp/temp-history-fan.saved"     # original pwm_enable values
 GUARD_PID="/tmp/temp-history-fan.pid"
+LOG_EVENT="/usr/libexec/temp-history/log-event.sh"
 
+# The scale of hwmon. It is right on the GL-BE14000 as well, although
+# /proc/gl-hw-info/fan_pwm_max says 127 there: 50 % is 3407 rpm, 100 % is 5228.
 PWM_MAX=255
 PROC_DIR="/proc"
 TAB="	"
@@ -57,6 +60,16 @@ control_enabled() {
 }
 
 now() { date +%s; }
+
+# Records an event in syslog and in the package's own log. The fallback keeps
+# this script usable on its own.
+event() {  # event <level> <message>
+  if [ -f "$LOG_EVENT" ]; then
+    sh "$LOG_EVENT" "$1" "$2"
+  else
+    logger -t temp-history -p "daemon.$1" "$2"
+  fi
+}
 
 # kill -0 is not a liveness test: it succeeds for a zombie and for a reused
 # pid belonging to something else entirely. Confirm the process really is one
@@ -145,6 +158,8 @@ restore_auto() {
 # different speed. Signals are delivered between commands, so that delay is
 # entirely realistic. Idempotent — it can run twice (TERM then EXIT).
 guard_exit() {
+  [ -n "$GUARD_NAP" ] && kill "$GUARD_NAP" 2>/dev/null
+  GUARD_NAP=""
   _ge_cur=$(state_field gen 2>/dev/null)
   if [ ! -f "$STATE" ] || [ "$_ge_cur" = "$GUARD_GEN" ]; then
     restore_auto
@@ -156,23 +171,30 @@ guard_exit() {
 do_guard() {
   _expiry="$1"
   GUARD_GEN="$2"
+  GUARD_NAP=""
   case "$_expiry" in ''|*[!0-9]*) exit 1 ;; esac
   printf '%s\n' "$$" > "$GUARD_PID"
   trap guard_exit INT TERM HUP EXIT
 
-  # Poll in short steps. The loop body is what reacts to crit_temp, and a long
-  # sleep would both delay that failsafe and defer signal handling until it
-  # returned — a 15s sleep meant up to 15s before a stop took effect.
+  # Poll in short steps: the loop body is what reacts to crit_temp.
+  #
+  # The sleep runs in the background and is waited for. ash handles a signal
+  # only once the command in the foreground has finished, so a plain `sleep 3`
+  # kept whoever was changing the speed waiting for up to 3 seconds, and rpcd
+  # with them. `wait` is interrupted at once.
   while :; do
     [ -f "$STATE" ] || break                       # someone ran `auto`
     [ "$(state_field gen)" = "$GUARD_GEN" ] || exit 0   # superseded
     [ "$(now)" -ge "$_expiry" ] && break            # override expired
     if any_sensor_critical; then
-      logger -t temp-history -p daemon.warning \
-        "fan override cancelled: a sensor reached crit_temp — returning control to the kernel"
+      restore_auto                                 # the fan first, then the log
+      event warning "fan override cancelled: a sensor reached crit_temp — returning control to the kernel"
       break
     fi
-    sleep 3
+    sleep 3 &
+    GUARD_NAP=$!
+    wait "$GUARD_NAP"
+    GUARD_NAP=""
   done
   exit 0
 }
@@ -264,11 +286,13 @@ stop_guard() {
   _gp=$(guard_pid)
   [ -n "$_gp" ] || { rm -f "$GUARD_PID"; return 0; }
   kill "$_gp" 2>/dev/null
-  # Wait for it to actually go. The guard handles signals between commands, so
-  # this can take up to one poll interval.
+  # Wait for it to actually go, which takes it a few milliseconds. Looking at
+  # it takes about as long, so the first looks are made without a pause: not
+  # every BusyBox can sleep for less than a whole second.
   _w=0
-  while [ "$_w" -lt 50 ] && guard_alive "$_gp"; do
+  while [ "$_w" -lt 60 ] && guard_alive "$_gp"; do
     _w=$(( _w + 1 ))
+    [ "$_w" -le 20 ] && continue
     sleep 0.1 2>/dev/null || sleep 1
   done
   guard_alive "$_gp" && kill -9 "$_gp" 2>/dev/null
@@ -326,8 +350,7 @@ do_enforce() {
 
   if [ "$(now)" -ge "$_exp" ] || [ "$_alive" = "0" ] || any_sensor_critical; then
     [ "$_alive" = "0" ] && [ "$(now)" -lt "$_exp" ] && \
-      logger -t temp-history -p daemon.warning \
-        "fan override guard is gone before expiry — restoring kernel control"
+      event warning "fan override guard is gone before expiry — restoring kernel control"
     stop_guard
     restore_auto
   fi

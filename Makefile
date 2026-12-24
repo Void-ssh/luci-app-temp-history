@@ -14,30 +14,26 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-temp-history
-PKG_VERSION:=1.1.2
+PKG_VERSION:=1.2.1
 PKG_RELEASE:=1
 
 PKG_MAINTAINER:=Void
 PKG_LICENSE:=GPL-3.0-or-later
 PKG_LICENSE_FILES:=LICENSE
 
+# luci.mk otherwise takes this from the folder name, and the prepare hook below
+# is looked up by it. Pinned, so the build works whatever the folder is called.
+LUCI_NAME:=luci-app-temp-history
 LUCI_TITLE:=Temperature and fan history for LuCI
-LUCI_DESCRIPTION:=Long-term temperature and fan monitoring with a 30-day chart, \
-	configurable thresholds, manual fan control and watchdogs for silent failures. \
-	Readings are buffered in RAM and committed to flash once a day.
+LUCI_DESCRIPTION:=Long-term temperature and fan monitoring with 30-day and \
+	long-term charts, configurable thresholds, manual fan control and watchdogs \
+	for silent failures. Readings are buffered in RAM and committed to flash \
+	once a day.
 LUCI_DEPENDS:=+luci-base
 LUCI_PKGARCH:=all
 
-include $(TOPDIR)/feeds/luci/luci.mk
-
-# The version is stamped into the two files that report it, so the page can
-# tell the version it was served from the version it is running.
-define Build/Prepare
-	$(call Build/Prepare/Default)
-	$(SED) 's/@@PKG_VERSION@@/$(PKG_VERSION)/g' \
-		$(PKG_BUILD_DIR)/root/www/cgi-bin/get-temp-history.cgi \
-		$(PKG_BUILD_DIR)/htdocs/luci-static/resources/view/status/temperature-history.js
-endef
+# Everything from here to the include has to come BEFORE luci.mk: that file
+# evaluates the package itself, and only fills in what is still undefined.
 
 define Package/$(PKG_NAME)/conffiles
 /etc/config/temp_history
@@ -64,4 +60,24 @@ sh /usr/libexec/temp-history/setup.sh remove
 exit 0
 endef
 
-$(eval $(call BuildPackage,$(PKG_NAME)))
+# Runs after luci.mk has copied root/ and htdocs/ into the build folder.
+#
+# Named for this package on purpose. Defining plain Build/Prepare replaces the
+# rule that does that copying, and the build then stops on a missing file.
+#
+# The version is stamped into the two files that report it, so the page can
+# tell the version it was served from the version it is running. The modes are
+# set because a checkout made on Windows has every file at 0644.
+define Build/Prepare/$(LUCI_NAME)
+	$(SED) 's/@@PKG_VERSION@@/$(PKG_VERSION)/g' \
+		$(PKG_BUILD_DIR)/root/www/cgi-bin/get-temp-history.cgi \
+		$(PKG_BUILD_DIR)/htdocs/luci-static/resources/view/status/temperature-history.js
+	chmod 0755 $(PKG_BUILD_DIR)/root/etc/init.d/temp-history \
+		$(PKG_BUILD_DIR)/root/usr/libexec/temp-history/*.sh \
+		$(PKG_BUILD_DIR)/root/usr/libexec/rpcd/luci.temp-history \
+		$(PKG_BUILD_DIR)/root/www/cgi-bin/get-temp-history.cgi
+endef
+
+include $(TOPDIR)/feeds/luci/luci.mk
+
+# call BuildPackage - OpenWrt buildroot signature

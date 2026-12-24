@@ -29,8 +29,14 @@
 #     once and every later run short-circuits on a single [ -s ] test.
 #
 #   • The buffer is capped hourly (temp_history.main.max_rows) so a broken
-#     flush cron cannot grow /tmp without bound. UCI is read only in that
-#     hourly branch — the 15-minute path is fork-sensitive.
+#     flush cron cannot grow /tmp without bound. That setting is read only in
+#     the hourly branch; the two thresholds are the only UCI reads a normal
+#     run makes.
+#
+#   • Most of these routers have no battery clock. They boot at some older
+#     time and jump forward when NTP answers, so readings taken in between
+#     carry a wrong date. Every run compares the clock with the uptime, which
+#     never jumps, and has the rows still in RAM corrected when it did.
 #
 #   • Sensor names are trimmed of trailing whitespace only. `${v%%[[:space:]]*}`
 #     looks like a newline strip but turns "CPU Package" into "CPU" on any
@@ -60,6 +66,11 @@ SYS_BUF="/tmp/sys-history-buf.log"
 CPU_STATE="/tmp/temp-history-cpu.state"    # previous /proc/stat totals
 
 WARN_STAMP="/tmp/temp-history-zero.warn"
+CLOCK_STATE="/tmp/temp-history-clock.state"   # "epoch uptime" of the last run
+
+FLUSH_SCRIPT="/usr/libexec/temp-history/flush-temp-history.sh"
+FAN_SCRIPT="/usr/libexec/temp-history/fan-control.sh"
+LOG_EVENT="/usr/libexec/temp-history/log-event.sh"
 
 # Watchdog state. Both live in /tmp: they describe the CURRENT state, and a
 # reboot legitimately clears them.
@@ -76,6 +87,11 @@ STALL_SAMPLES=2         # consecutive 15-min samples before it is a fault
 DEFAULT_WARN=65
 DEFAULT_CRIT=80
 
+# How far a sensor has to fall below a threshold before it counts as back
+# under it. Without this a sensor hovering at the threshold reports a crossing
+# and a recovery every 15 minutes: 35 events in a single day, measured.
+HYSTERESIS=2
+
 # Buffer cap, matching the flush script's retention. Read from UCI only in the
 # hourly housekeeping branch below — the collector runs every 15 minutes and
 # this would otherwise be a fork three times an hour for a value that almost
@@ -91,6 +107,43 @@ TS="$1"
 MINUTE="$2"
 HOURLY=0
 [ "$MINUTE" = "00" ] && HOURLY=1
+
+# Records an event in syslog and in the package's own log. The fallback keeps
+# this script usable on its own.
+event() {  # event <level> <message>
+  if [ -f "$LOG_EVENT" ]; then
+    sh "$LOG_EVENT" "$1" "$2" "$TS"
+  else
+    logger -t temp-history -p "daemon.$1" "$2"
+  fi
+}
+
+# ── Read uptime (zero forks: shell built-in + string trimming) ────────────
+# /proc/uptime format: "12345.67 23456.78"  →  integer seconds = "12345"
+if read -r _uptime_raw _ 2>/dev/null < /proc/uptime; then
+  UPTIME_SECS="${_uptime_raw%%.*}"
+else
+  UPTIME_SECS=0
+fi
+case "$UPTIME_SECS" in ''|*[!0-9]*) UPTIME_SECS=0 ;; esac
+
+# ── Did the clock jump since the last run? ────────────────────────────────
+# (epoch - uptime) is the moment of boot, a constant until somebody sets the
+# clock. Two minutes of tolerance, because ordinary drift between two runs is
+# far below that. The flush script owns the correction, since it is also the
+# one that must never commit rows that still need it.
+if read -r _ct _cu _ 2>/dev/null < "$CLOCK_STATE"; then
+  case "$_ct:$_cu" in
+    :*|*:|*[!0-9:]*) ;;
+    *)
+      _step=$(( (TS - UPTIME_SECS) - (_ct - _cu) ))
+      if [ "$_step" -gt 120 ] || [ "$_step" -lt -120 ]; then
+        [ -f "$FLUSH_SCRIPT" ] && sh "$FLUSH_SCRIPT" redate >/dev/null 2>&1
+      fi
+      ;;
+  esac
+fi
+printf '%s %s\n' "$TS" "$UPTIME_SECS" > "$CLOCK_STATE"
 
 # Trailing-whitespace trim that preserves internal spaces.
 # "CPU Package \n" → "CPU Package"   (the old %%[[:space:]]* gave "CPU")
@@ -248,13 +301,17 @@ done < "$SENSOR_MAP"
 # Every sensor unreadable usually means the map is stale — hwmon devices get
 # renumbered across kernel upgrades. Deliberately NOT auto-regenerated: a new
 # map can have a different column count, which would silently misalign every
-# historical row. Warn instead, at most once an hour, and let the operator
-# delete temp-sensors.conf when they are ready to start a fresh series.
+# historical row. Warn instead, and let the operator delete temp-sensors.conf
+# when they are ready to start a fresh series. The first time is an event; the
+# hourly reminder after that is for syslog only, or it would push everything
+# else out of the event log within days.
 if [ "$NONZERO" = "0" ]; then
-  if [ "$HOURLY" = "1" ] || [ ! -f "$WARN_STAMP" ]; then
-    logger -t temp-history -p daemon.warning \
-      "all sensors read 0 — $SENSOR_MAP may be stale (hwmon renumbering?)"
+  _stale="all sensors read 0 — $SENSOR_MAP may be stale (hwmon renumbering?)"
+  if [ ! -f "$WARN_STAMP" ]; then
+    event warning "$_stale"
     : > "$WARN_STAMP"
+  elif [ "$HOURLY" = "1" ]; then
+    logger -t temp-history -p daemon.warning "$_stale"
   fi
 elif [ -f "$WARN_STAMP" ]; then
   rm -f "$WARN_STAMP"
@@ -266,7 +323,8 @@ fi
 # syslog line — a thermal event leaves a trace that outlives the browser tab.
 # Only TRANSITIONS are logged — ok→warn,
 # warn→crit, and every recovery — so a router sitting above warn for a week
-# produces one line, not 672.
+# produces one line, not 672. A level is left only once the reading is
+# HYSTERESIS degrees under it, so sitting right ON a threshold is quiet too.
 #
 # Doing it inside the existing conversion awk keeps the whole thing at one
 # fork: awk reads the previous levels itself and rewrites them itself.
@@ -276,7 +334,7 @@ case "$WARN_T" in ''|*[!0-9]*) WARN_T="$DEFAULT_WARN" ;; esac
 case "$CRIT_T" in ''|*[!0-9]*) CRIT_T="$DEFAULT_CRIT" ;; esac
 
 AWK_OUT=$(awk -v raws="$RAWS" -v names="$NAMES" -v warn="$WARN_T" -v crit="$CRIT_T" \
-              -v state="$LEVEL_STATE" 'BEGIN {
+              -v hyst="$HYSTERESIS" -v state="$LEVEL_STATE" 'BEGIN {
   FS = "\t"
   n  = split(raws, a, " ")
   split(names, nm, "\t")
@@ -299,10 +357,12 @@ AWK_OUT=$(awk -v raws="$RAWS" -v names="$NAMES" -v warn="$WARN_T" -v crit="$CRIT
     was = (i in prev) ? prev[i] : "ok"
     # 0 means the sensor could not be read, not that it is cold. Carry the
     # previous level rather than reporting a recovery that did not happen.
-    if (a[i] == 0)      lvl = was
-    else if (c >= crit) lvl = "crit"
-    else if (c >= warn) lvl = "warn"
-    else                lvl = "ok"
+    if (a[i] == 0)                               lvl = was
+    else if (c >= crit)                          lvl = "crit"
+    else if (was == "crit" && c > crit - hyst)   lvl = "crit"
+    else if (c >= warn)                          lvl = "warn"
+    else if (was != "ok" && c > warn - hyst)     lvl = "warn"
+    else                                         lvl = "ok"
 
     if (lvl != was)
       printf "LOG\t%s\t%s\t%s\t%.1f\n", lvl, was, nm[i], c
@@ -327,29 +387,17 @@ while IFS="$TAB" read -r _tag _rest; do
       # crit is an error, warn and every recovery a notice, so `logread` can
       # be filtered down to the events that actually matter.
       if [ "$_lvl" = "crit" ]; then
-        logger -t temp-history -p daemon.err \
-          "$_sname reached ${_stemp}°C — at or above crit (${CRIT_T}°C)"
+        event err    "$_sname reached ${_stemp}°C — at or above crit (${CRIT_T}°C)"
       elif [ "$_lvl" = "warn" ] && [ "$_was" = "ok" ]; then
-        logger -t temp-history -p daemon.notice \
-          "$_sname reached ${_stemp}°C — at or above warn (${WARN_T}°C)"
+        event notice "$_sname reached ${_stemp}°C — at or above warn (${WARN_T}°C)"
       else
-        logger -t temp-history -p daemon.notice \
-          "$_sname is ${_stemp}°C — ${_was} → ${_lvl}"
+        event notice "$_sname is ${_stemp}°C — ${_was} → ${_lvl}"
       fi
       ;;
   esac
 done <<AWK_EOF
 $AWK_OUT
 AWK_EOF
-
-# ── Read uptime (zero forks: shell built-in + string trimming) ────────────
-# /proc/uptime format: "12345.67 23456.78"  →  integer seconds = "12345"
-if read -r _uptime_raw _ 2>/dev/null < /proc/uptime; then
-  UPTIME_SECS="${_uptime_raw%%.*}"
-else
-  UPTIME_SECS=0
-fi
-case "$UPTIME_SECS" in ''|*[!0-9]*) UPTIME_SECS=0 ;; esac
 
 # ── Read fan tachometers ──────────────────────────────────────────────────
 # On passively cooled hardware the map holds only its two comment lines, so
@@ -435,10 +483,9 @@ if [ -s "$FAN_MAP" ]; then
   while IFS="$TAB" read -r _ev _n _v; do
     [ -n "$_ev" ] || continue
     if [ "$_ev" = "stall" ]; then
-      logger -t temp-history -p daemon.err \
-        "fan $_n is being driven at pwm $_v but reports 0 rpm — blocked, seized or unplugged"
+      event err "fan $_n is being driven at pwm $_v but reports 0 rpm — blocked, seized or unplugged"
     else
-      logger -t temp-history -p daemon.notice "fan $_n is turning again ($_v rpm)"
+      event notice "fan $_n is turning again ($_v rpm)"
     fi
   done <<STALL_EOF
 $STALL_LOG
@@ -498,7 +545,7 @@ if [ -r /proc/stat ]; then
         [ "$_busy" -lt 0 ] && _busy=0
         _t10=$(( ( _busy * 1000 + _dt / 2 ) / _dt ))
         [ "$_t10" -gt 1000 ] && _t10=1000
-        CPU_PCT=$(printf '%d.%d' "$(( _t10 / 10 ))" "$(( _t10 % 10 ))")
+        CPU_PCT="$(( _t10 / 10 )).$(( _t10 % 10 ))"
       fi
       ;;
   esac
@@ -531,14 +578,16 @@ if [ -r /proc/meminfo ]; then
   if [ "$_mt" -gt 0 ]; then
     [ "$_ma" -gt "$_mt" ] && _ma="$_mt"
     _u10=$(( ( ( _mt - _ma ) * 1000 + _mt / 2 ) / _mt ))
-    MEM_PCT=$(printf '%d.%d' "$(( _u10 / 10 ))" "$(( _u10 % 10 ))")
+    MEM_PCT="$(( _u10 / 10 )).$(( _u10 % 10 ))"
     _c10=$(( ( ( _mt - _mf ) * 1000 + _mt / 2 ) / _mt ))
-    MEM_PCT_C=$(printf '%d.%d' "$(( _c10 / 10 ))" "$(( _c10 % 10 ))")
+    MEM_PCT_C="$(( _c10 / 10 )).$(( _c10 % 10 ))"
   fi
 fi
 
 # ── Append to RAM buffers (no flash write) ────────────────────────────────
-printf '%s\t%s\n' "$TS" "$VALS"        >> "$BUF_FILE"
+# No VALS means the awk above died, and a row with no columns in it would be
+# worse than the gap that is there anyway.
+[ -n "$VALS" ] && printf '%s\t%s\n' "$TS" "$VALS" >> "$BUF_FILE"
 printf '%s\t%s\n' "$TS" "$UPTIME_SECS" >> "$UPTIME_BUF"
 [ -n "$FAN_VALS" ] && printf '%s\t%s\n' "$TS" "$FAN_VALS" >> "$FAN_BUF"
 printf '%s\t%s\t%s\t%s\n' "$TS" "$CPU_PCT" "$MEM_PCT" "$MEM_PCT_C" >> "$SYS_BUF"
@@ -547,8 +596,7 @@ printf '%s\t%s\t%s\t%s\n' "$TS" "$CPU_PCT" "$MEM_PCT" "$MEM_PCT_C" >> "$SYS_BUF"
 # The guard process started by fan-control.sh is what normally enforces the
 # timeout. This catches the case where it was killed (OOM, a stray kill -9)
 # and the fan would otherwise be stuck at a manual speed indefinitely.
-[ -x /usr/libexec/temp-history/fan-control.sh ] && \
-  /usr/libexec/temp-history/fan-control.sh enforce >/dev/null 2>&1
+[ -x "$FAN_SCRIPT" ] && "$FAN_SCRIPT" enforce >/dev/null 2>&1
 
 # ── Hourly housekeeping: keep the RAM buffer bounded ──────────────────────
 # If the nightly flush cron is missing or failing, these files would otherwise

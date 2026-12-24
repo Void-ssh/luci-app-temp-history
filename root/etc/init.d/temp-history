@@ -1,0 +1,18 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Void
+#
+# Not a daemon: nothing runs, and there is nothing to start. This exists for
+# its stop half. On the way down procd runs every /etc/rc.d/K* script, so a
+# reboot or a shutdown first writes out the readings still in RAM. Without it
+# each reboot threw away everything since 01:05.
+#
+# STOP is low so it runs before anything it could depend on has gone.
+#
+# A crash, a pulled plug and a firmware upgrade do not come through here.
+
+STOP=10
+
+stop() {
+	/usr/libexec/temp-history/flush-temp-history.sh >/dev/null 2>&1
+}

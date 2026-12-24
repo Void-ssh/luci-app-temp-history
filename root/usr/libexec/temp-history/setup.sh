@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Void
 # setup.sh install | remove
+# setup.sh backup <file> | restore <file>
 #
 # Everything the package's postinst and prerm need to do, in a file that ships
 # WITH the package rather than living only inside packaging metadata. Three
@@ -13,6 +14,12 @@
 #     firmware upgrade that keeps /etc but not /etc/crontabs — then
 #     `setup.sh install` puts collection back without reinstalling anything.
 #   • It can be tested, and is.
+#
+# backup and restore are the Settings panel's two buttons as commands, for a
+# script that sets a router up again after a factory reset:
+#
+#     apk add --allow-untrusted /tmp/luci-app-temp-history_*.apk
+#     sh /usr/libexec/temp-history/setup.sh restore /tmp/temp-history-backup.tar.gz
 
 HELPER_DIR="/usr/libexec/temp-history"
 COLLECT="$HELPER_DIR/collect-temp-history.sh"
@@ -22,9 +29,42 @@ SETPOINTS="$HELPER_DIR/glfan-setpoints.sh"
 DEVINFO="$HELPER_DIR/device-info.sh"
 EVENTS="$HELPER_DIR/events.sh"
 RESETH="$HELPER_DIR/reset-history.sh"
+LOGEVT="$HELPER_DIR/log-event.sh"
+BACKUP="$HELPER_DIR/backup.sh"
 CGI="/www/cgi-bin/get-temp-history.cgi"
 RPCD_PLUGIN="/usr/libexec/rpcd/luci.temp-history"
+INITD="/etc/init.d/temp-history"
 DATA_DIR="/root/website"
+
+# True once rpcd offers every method the installed plugin declares. Asking the
+# plugin for its own list means a method added later is covered without anyone
+# remembering to add it here.
+rpcd_is_current() {
+  _ric_live=$(ubus -v list luci.temp-history 2>/dev/null)
+  [ -n "$_ric_live" ] || return 1
+  # { "flush": { }, "reset": { "sensor": 0 } }  ->  flush reset
+  for _ric_m in $("$RPCD_PLUGIN" list 2>/dev/null | \
+                  sed -e 's/{[^{}]*}//g' -e 's/[^A-Za-z,]//g' -e 's/,/ /g'); do
+    case "$_ric_live" in *"\"$_ric_m\""*) ;; *) return 1 ;; esac
+  done
+  return 0
+}
+
+# rpcd only looks at its plugins when it starts, so new methods do not exist
+# until it does. A RELOAD is enough: on SIGHUP rpcd saves its sessions and
+# executes itself again, plugins included. A restart does the same but throws
+# every session away, which signs the admin out in the middle of an upgrade.
+#
+# Reload, then look. Only if the methods really are not there does it restart.
+refresh_rpcd() {
+  if /etc/init.d/rpcd reload >/dev/null 2>&1; then
+    for _rr in 1 2 3; do
+      sleep 1
+      rpcd_is_current && return 0
+    done
+  fi
+  /etc/init.d/rpcd restart >/dev/null 2>&1 || true
+}
 
 do_install() {
   # rpcd SKIPS any file in /usr/libexec/rpcd without the user-execute bit
@@ -35,7 +75,8 @@ do_install() {
   # supported:false, and the panel then says "nothing logged" — which is the
   # one thing it exists to never say wrongly.
   chmod 0755 "$COLLECT" "$FLUSH" "$FANCTL" "$SETPOINTS" "$DEVINFO" "$EVENTS" \
-             "$RESETH" "$CGI" "$RPCD_PLUGIN" 2>/dev/null
+             "$RESETH" "$LOGEVT" "$BACKUP" "$CGI" "$RPCD_PLUGIN" "$INITD" \
+             2>/dev/null
 
   mkdir -p "$DATA_DIR"
 
@@ -80,22 +121,13 @@ do_install() {
   /etc/init.d/cron enable  >/dev/null 2>&1
   /etc/init.d/cron restart >/dev/null 2>&1
 
+  # The shutdown hook: flushes the RAM buffer when the router reboots.
+  "$INITD" enable >/dev/null 2>&1
+
   # One collection immediately, so the page has something to show.
   "$COLLECT" >/dev/null 2>&1 &
 
-  # RESTART, not reload. rpcd builds its method table when it loads, so a
-  # `reload` re-reads the ACLs but leaves a newly added ubus method missing —
-  # verified on a live router, where resetHistory did not appear in
-  # `ubus -v list luci.temp-status` until rpcd was restarted by hand. The
-  # frontend then falls back to the CGI, and for the methods that have no CGI
-  # route (fan control, setpoints, reset) the button simply fails.
-  #
-  # The cost is that ubus sessions are dropped, so an admin who is signed in
-  # to LuCI during the upgrade may have to sign in again. That is a far
-  # smaller surprise than a control that does nothing until someone thinks to
-  # restart a daemon.
-  /etc/init.d/rpcd restart >/dev/null 2>&1 || \
-    /etc/init.d/rpcd reload >/dev/null 2>&1 || true
+  refresh_rpcd
 
   rm -f /tmp/luci-indexcache* 2>/dev/null
   rm -rf /tmp/luci-modulecache 2>/dev/null
@@ -112,6 +144,8 @@ do_remove() {
   # deleted. Kernel control is restored before anything is removed.
   [ -x "$FANCTL" ] && "$FANCTL" auto >/dev/null 2>&1
 
+  [ -x "$INITD" ] && "$INITD" disable >/dev/null 2>&1
+
   crontab -l 2>/dev/null \
     | grep -v 'collect-temp-history\|flush-temp-history' \
     | crontab - 2>/dev/null || true
@@ -123,7 +157,8 @@ do_remove() {
         /tmp/temp-history-zero.warn /tmp/temp-history-reset.stamp \
         /tmp/temp-history-levels.state /tmp/temp-history-fan.stall \
         /tmp/temp-history-fan.state /tmp/temp-history-fan.saved \
-        /tmp/temp-history-fan.pid
+        /tmp/temp-history-fan.pid /tmp/temp-history-events.log \
+        /tmp/temp-history-clock.state /tmp/temp-history-restore.tar.gz
   rmdir /tmp/temp-history-flush.lock 2>/dev/null
   return 0
 }
@@ -131,8 +166,16 @@ do_remove() {
 case "$1" in
   install) do_install ;;
   remove)  do_remove ;;
+  backup)
+    [ -n "$2" ] || { printf 'usage: %s backup <file>\n' "${0##*/}" >&2; exit 1; }
+    sh "$BACKUP" create > "$2" || exit 1
+    ;;
+  restore)
+    [ -n "$2" ] || { printf 'usage: %s restore <file>\n' "${0##*/}" >&2; exit 1; }
+    sh "$BACKUP" restore "$2" || exit 1
+    ;;
   *)
-    printf 'usage: %s {install|remove}\n' "${0##*/}" >&2
+    printf 'usage: %s {install|remove|backup <file>|restore <file>}\n' "${0##*/}" >&2
     exit 1
     ;;
 esac

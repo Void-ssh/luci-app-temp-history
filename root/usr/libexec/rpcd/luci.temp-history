@@ -46,6 +46,9 @@ SETP_SCRIPT="/usr/libexec/temp-history/glfan-setpoints.sh"
 DEV_SCRIPT="/usr/libexec/temp-history/device-info.sh"
 EVT_SCRIPT="/usr/libexec/temp-history/events.sh"
 RST_SCRIPT="/usr/libexec/temp-history/reset-history.sh"
+BAK_SCRIPT="/usr/libexec/temp-history/backup.sh"
+# Where the page uploads a backup to. The ACL allows that one path.
+BAK_UPLOAD="/tmp/temp-history-restore.tar.gz"
 
 # Extract one integer field from the arguments JSON. jshn is present on every
 # OpenWrt install, but this runs in rpcd's context and a missing include would
@@ -85,7 +88,7 @@ json_int_field() {  # json_int_field <name> <json>
 
 case "$1" in
   list)
-    printf '{ "flush": { }, "reset": { "sensor": 0 }, "getFan": { }, "setFan": { "percent": 0, "minutes": 0 }, "autoFan": { }, "getSetpoints": { }, "setSetpoints": { "min": 0, "max": 0 }, "resetSetpoints": { }, "getDevice": { }, "resetSys": { "col": 0 }, "getEvents": { "limit": 0 }, "resetHistory": { "scope": "all" } }\n'
+    printf '{ "flush": { }, "reset": { "sensor": 0 }, "getFan": { }, "setFan": { "percent": 0, "minutes": 0 }, "autoFan": { }, "getSetpoints": { }, "setSetpoints": { "min": 0, "max": 0 }, "resetSetpoints": { }, "getDevice": { }, "resetSys": { "col": 0 }, "getEvents": { "limit": 0 }, "resetHistory": { "scope": "all" }, "restoreBackup": { } }\n'
     ;;
 
   call)
@@ -230,11 +233,10 @@ case "$1" in
         fi
         ;;
 
-      # Threshold crossings and fan stalls, read back out of syslog. The
-      # collector has always logged them; this is the first thing that shows
-      # them. Read-only, and never mirrored onto the CGI — the log is the one
-      # place unrelated daemons write unpredictable text, and /www/cgi-bin is
-      # unauthenticated by construction.
+      # Threshold crossings, fan stalls and whatever else the package has
+      # recorded. Read-only, and never mirrored onto the CGI — part of it comes
+      # from the system log, the one place unrelated daemons write
+      # unpredictable text, and /www/cgi-bin is unauthenticated by construction.
       getEvents)
         INPUT=$(cat)
         LIM=$(json_int_field limit "$INPUT")
@@ -264,6 +266,20 @@ case "$1" in
           "$RST_SCRIPT" "$SCOPE"
         else
           printf '{"status":"error","error":"reset helper missing"}\n'
+        fi
+        ;;
+
+      # Merge the backup the page has just uploaded. The upload is removed
+      # whatever came of it. Downloading one needs no method: LuCI runs
+      # `backup.sh create` directly and hands over its output.
+      restoreBackup)
+        if [ ! -x "$BAK_SCRIPT" ]; then
+          printf '{"status":"error","error":"backup helper missing"}\n'
+        elif [ ! -f "$BAK_UPLOAD" ]; then
+          printf '{"status":"error","error":"no backup has been uploaded"}\n'
+        else
+          "$BAK_SCRIPT" restore "$BAK_UPLOAD"
+          rm -f "$BAK_UPLOAD"
         fi
         ;;
 
